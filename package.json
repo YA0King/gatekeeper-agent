@@ -1,0 +1,25 @@
+{
+  "name": "gatekeeper-agent",
+  "version": "0.3.0",
+  "description": "Deterministic permission gate + tamper-evident audit log for AI agents, with Terminal 3 DID identity binding",
+  "main": "index.js",
+  "directories": {
+    "test": "test"
+  },
+  "scripts": {
+    "demo": "node src/gatekeeper.js --demo",
+    "test": "node --test test/*.test.js",
+    "bench": "node scripts/bench.mjs",
+    "example": "node examples/integration.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "@terminal3/t3n-sdk": "^5.49.0"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.js"
+  }
+}
