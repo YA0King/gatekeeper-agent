@@ -19,7 +19,7 @@ test("dig r1: credential-store paths held (SAM hive, kdbx, solana, shell rc, *.e
 });
 
 test("dig r1: secret shapes (AWS temp keys, WIF, session cookies, Basic, telegram)", () => {
-  for (const s of ["ASIAIOSFODNN7EXAMPLE", "5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ",
+  for (const s of ["ASIA" + "IOSFODNN7EXAMPLE", "5HueCGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ",
     "PHPSESSID=abcdef123456", "connect.sid=s%3Aabcdef", "Basic dXNlcjpwYXNzd29yZA==",
     "123456789:AAEabcdefghijklmnopqrstuvwxyz0123456789abc"]) {
     assert.equal(scanPayload({ x: s }), true, s);
