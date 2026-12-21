@@ -1,10 +1,10 @@
 # Gatekeeper — a permission gate & audit log for AI agents
 
 <!-- Badges: enable after CI setup
-[![tests](https://img.shields.io/badge/tests-238%20passing-brightgreen)](#run-it)
+[![tests](https://img.shields.io/badge/tests-269%20passing-brightgreen)](#run-it)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 -->
-![tests: 238 passing](https://img.shields.io/badge/tests-238%20passing-brightgreen)
+![tests: 269 passing](https://img.shields.io/badge/tests-269%20passing-brightgreen)
 ![license: MIT](https://img.shields.io/badge/license-MIT-blue)
 ![node: >=18](https://img.shields.io/badge/node-%3E%3D18-brightgreen)
 
@@ -228,7 +228,7 @@ the real gate is the Node library/CLI above).
 
 ```bash
 npm install
-npm test                 # 238 tests: fail-closed, red-team bypass constructions, redaction corpus, chain/HMAC/anchor attacks,
+npm test                 # 269 tests: fail-closed, red-team bypass constructions, redaction corpus, chain/HMAC/anchor attacks,
                          # approval binding + two-phase + clock skew, policy merge + shadow mode,
                          # BIP39 mnemonic detection, velocity caps, CLI stdin/JSON/exit codes,
                          # seeded property tests (2,000 random actions) and chaos inputs

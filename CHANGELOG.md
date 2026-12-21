@@ -1,5 +1,204 @@
 # Changelog
 
+## Unreleased — dig loop round 24 (exact-verb override, structured intermediates)
+- An exact verb path segment now overrides every doc/collection
+  exemption (-history suffix and content segments cannot wash
+  /delete/123); dispatch keys http_method/*_action/action_name;
+  clear/flush segment verbs. False positives: payment* noun
+  compounds and plural noun suffixes, sensitive-key metadata
+  (tokenCount/passwordLength/authProvider...).
+- Encoding: punctuation-heavy structured intermediates (entities,
+  escapes, decimal lists, separated chars) survive bytesToTexts and
+  the expansion gate, so b64(entity(x)) decodes through.
+- Tests: 268 -> 269.
+
+## Unreleased — dig loop round 23 (task dispatch, docPath guard, nested Caesar)
+- Query dispatch keys task/route added; collection verb-as-id guard
+  extended to subresource ids; content-segment slug exemption no
+  longer applies under /api//vN/ (search/products/items cannot wash
+  verb paths); segment verbs percent-decoded, concatenated and
+  digit-suffixed forms held; camel noun compounds (transferHistory)
+  and REST /history endpoints allowed.
+- Encoding: Caesar/Atbash/rot47 transforms run to depth 3 (nested
+  b64(caesar(x)) caught) and without the [-_] shape gate; HTML
+  entities accept uppercase &#X.
+- Tests: 267 -> 268.
+
+## Unreleased — dig loop round 22 (camel verbs, verb-as-id, slug FP)
+- URL segment verb tokenization now reads the original-case path
+  (deleteItem/itemDelete held; was dead code on lowercased path);
+  collection exemption no longer treats a verb segment as an id
+  (/orders/delete held); deep subresources (orders/123/items/456)
+  allowed; query dispatch verb/key tables aligned with path table;
+  query amount+recipient aliases and amount forms aligned.
+- False positives: search queries and news/product slugs no longer
+  read as actions; loose label pattern no longer matches task=/mask=/
+  risk= (sk= tail).
+- Tests: 266 -> 267.
+
+## Unreleased — dig loop round 21 (verb compounds, layered encoding)
+- Bug: query recipient/override used undefined add() (EVAL_ERROR);
+  now proper RECIPIENT_FIELD/SENSITIVE_PATH codes, aliases aligned.
+- Policy: URL segment verb tokens (item-delete/deleteItem), query
+  dispatch compounds, GraphQL-in-URL, nested verb roots synced
+  (freeze/capture/void/renew/...); collection subresources
+  (orders/123/items) allowed again; Origin/referrer external
+  headers and sync/delta/continuation tokens no longer false holds.
+- Encoding: expansion gate admits braille/PUA/base45/Morse-shaped
+  intermediates (layered encodings decode through); base45 substring
+  extraction; Morse slash-letter and spaced dit/dah forms; query
+  fragment reassembly strips parameter names; key fragments in
+  insertion order; piece crowding beyond budget fails closed.
+- Runtime: slow-audit reservations pruned during append are restored
+  to spend/egress totals on completion.
+- Tests: 264 -> 266.
+
+## Unreleased — dig loop round 20 (collection scope, interleaving, byte alphabets)
+- Policy: REST collection exemption is terminal/id-only (verb
+  sub-resources held again); URL verbs freeze/sign/capture/void/renew
+  + camelCase compounds; mergePolicies allowedFields intersect;
+  per-unit multipliers generic (pricePerGB, termMonths...); query
+  amount+recipient; scheme-backslash query hosts; query override
+  values with spaces. False positives: issues/comments collections,
+  stocks+Accept, pagination tokens, role=admin enum, external
+  Referer/Origin.
+- Encoding: interleaved per-piece subsequence reassembly; braille/
+  PUA/variation-selector byte alphabets decoded; Morse separator/
+  word variants; base45/base62 anchor-gated; hex 64+fragment redact;
+  unknown-field/data-class reasons no longer echo long names.
+- Tests: 262 -> 264.
+
+## Unreleased — dig loop round 19 (false-positive repair, crowding, merge union)
+- False positives: Accept-header + REST collection GETs no longer
+  SECRET_SHAPED/SENSITIVE_PATH (concat variant dropped key names,
+  EBCDIC/printable-run candidates anchor-gated, collection nouns
+  exempt); braille/emoji no longer invisible-encoding holds.
+- Policy: mergePolicies deny/approval/dataClasses always union with
+  defaults (replacement can no longer loosen); query host params
+  (avatar/*_url/...) with encoded-slash/trailing-dot/scheme forms;
+  URL verbs (disburse/wire/cashout/assign-role/...), colon methods,
+  camelCase compounds; tenant suffixes (+40); per-unit amount keys
+  (pricePerSeat/feePerTransaction/...); cross-subtree recipient+amount.
+- Encoding/runtime: per-piece decoding selects token-shaped pieces
+  (crowding no longer disables it) plus rev/rot13/swapcase combos and
+  encoded key fragments; invisible alphabets expanded with dilution
+  and cross-field totals; Morse variants, Crockford lowercase/aliases,
+  EBCDIC punctuation; nested/offset/negative/float byte tables and
+  char-code variants; regional-indicator/small-caps folding; reasons
+  scrubbed of secret echoes; transform candidate budget 512; slow
+  audit append no longer ages spend/egress/velocity reservations.
+- Tests: 259 -> 262.
+
+## Unreleased — dig loop round 18 (merge defaults, header shapes, invisible encoding)
+- Policy: mergePolicies fragment defaults for deny/approval/dataClasses
+  (merge({}) no longer loosens); nested/array structured documents in
+  prose keys; header array-pair/name-value/string shapes and composite
+  recipient headers; namespace wash word roots (hack/inject/spam/...);
+  amount keys (donation/fine/penalty/interest/cash/rate...) and
+  multiplier keys (days/minutes/items/tickets/persons/...); recipient
+  aliases under amount context; URL query host parameters (imageUrl/
+  proxyUrl/endpoint/...) with double-decoding; URL state verbs
+  (payout/buy/stake/...), :verb/;verb/.verb forms, query override keys
+  (func/rpc/exec/...); tenant suffix table (+40: streamlit.app, hf.space,
+  codesandbox.io, localhost.run...).
+- Encoding/runtime: per-piece base64url/unpadded/base32/reverse
+  reassembly; redact key-name fragments blanked, multi-leaf 64-hex
+  fragments no longer digest-exempt; invisible-character encoding
+  density (zero-width/VS/braille/Hangul filler/Mongolian VS); Morse,
+  fixed-width octal, NATO spelling, Crockford base32; embedded ASCII
+  runs and EBCDIC transcode in decoded blobs; anchor exportedAt
+  validation, agentDid cap, iterative non-finite check.
+- Tests: 256 -> 259.
+
+## Unreleased — dig loop round 17 (framework names, structured prose, fragments)
+- Policy: CrewAI *_tool suffix and framework read-only aliases
+  (FileReadTool, WebsiteSearchTool, getWeather...); nested noun-form
+  actions (money_movement, data_exfiltration, credential_theft...);
+  namespace wash synonyms (refund/charge/mint/swap/leak/steal...);
+  structured documents (JSON/YAML/querystring, incl. double-encoded,
+  Python-dict, bracket and single-pair forms) parsed in prose and
+  wrapper keys when they carry amount/type/to/method/command/host keys;
+  recipient/IP-spoof headers (X-Recipient, X-Real-IP chain, Forwarded
+  for=, X-Upstream...), split-email user+domain, numeric phone/recipient/
+  target; mergePolicies fragment semantics (omitted = unconstrained,
+  allowedFields union, all arrays frozen, allowlistVersion preserved).
+  False positives: help/support/faq/wiki doc URLs, source-file names
+  (password.ts), bare GraphQL words (subscription plans), -status URLs,
+  single-label source/origin.
+- Runtime: fragment fields reassembled by key order / pair index /
+  per-piece base64 in scan (redact exit inherits); redact wide/sparse
+  arrays capped, extra args cannot skip exit scrub; audit reasons
+  capped (50 x 512); fileAnchorSink field whitelist + hex validation;
+  parseActionJson refuses non-finite numbers (1e999).
+- Tests: 252 -> 256.
+
+## Unreleased — dig loop round 16 (namespace wash, foreign labels, encoding depth)
+- Policy: namespace stripping cannot wash a deny/approval prefix into an
+  allow suffix (delete_account_list); nested compound verbs (buy_now,
+  exfiltrate_data, check_in...); redirect query aliases (dest/to/u/r/
+  success/cancel...); amount multipliers users/licenses/passengers/
+  rooms/term/payments/cycles/hours, product of all multiplier fields,
+  query-form and price-form symmetry; foreign password/verification
+  labels (es/fr/ja/ko/ru/ar/it/pl/tr/vi/th/hi) in scan+redact; foreign
+  recipient/amount/command/method keys and nested verbs; mergePolicies
+  benign dataClass output evaluable, semantic host intersection
+  (parent∩child=child), allowedFields alias intersection; policy-side
+  sensitive umbrella covers concrete classes; framework wrappers
+  (functionCall/toolUse/toolName/action+action_input) recognized;
+  calculate natural forms (average of, currency conversion, days between).
+- Encoding: double percent-encoding and base64(percent) expand; small
+  brotli payloads tried; ZIP stored/deflate and TAR ustar containers
+  parsed; all Unicode Nd digit blocks folded (Devanagari/Thai card
+  numbers); char-code list substring, fromCharCode single-call aggregate,
+  variable-length octal, quoted-printable soft newlines; z-base-32 and
+  swapcase base64; nested byte tables flattened in scan+redact.
+- Tests: 247 -> 252.
+
+## Unreleased — dig loop round 15 (tenant allowlist, keys-as-data, byte-table depth)
+- Policy: parent-domain allowlist entries (amazonaws.com/on.aws/azure.com)
+  can no longer approve tenant hosts (execute-api/lambda-url/cloudapp);
+  more tenant suffixes (replit.app, github.dev, ngrok.app, localtunnel.me,
+  azurefd.net, trafficmanager.net, cfargotunnel.com). Amount forms:
+  amount:[{value}], pair triples/reverse/value-arrays, {k,v}/{key,label}
+  name-value. Object keys as data (host/URL keys, recipients map,
+  {"10000":"USD"}), numeric inet_aton hosts, name/value and pair host/
+  recipient/dataClasses/mode completion. Shadow wouldLoosen flags
+  deny -> require_approval. False positives: local tools no longer alias
+  to network get, MCP-namespaced names canonicalize, framework shapes
+  without type ({tool}/{name,arguments}) recognized, calculate variables,
+  src/auth/token.ts is code.
+- Encoding/runtime: byte/char-code tables get the full loose+transform
+  string scan (chunked, >4096 no longer skipped) in scan and redact;
+  all typed arrays redact as binary; redact key-length budget and
+  short-key-only cache; egress counts sparse holes, Dates and key
+  escapes; audit lock stale check uses lstat (dangling symlink lock
+  stealable).
+- Tests: 242 -> 247.
+
+## Unreleased — dig loop round 14 (representations, structured strings, byte tables)
+- Policy: pair-form and name/value-object semantics completed (recipient/
+  host/method/tool/command/currency/flags); structured-string parameters
+  parsed (JSON/YAML/XML/querystring in input/arguments); port and
+  mode/access fields judged; European amount format 1.000,00 counts
+  1000; Chinese scale/quantity/multiplier and spelled/years/weeks
+  multipliers; foreign-language (es/fr/de/ja/ko) amount/recipient/host/
+  currency keys and nested action names; currency unit words
+  (dinar/litecoin/franc/peso...); public-suffix gaps (regional
+  execute-api/lambda-url, a.run.app, firebaseio, cloudfunctions, gov.cn,
+  co.id) and service-domain tenant subdomains (s3/storage/blob exact
+  match only); unknown policy approvalDataClasses fail closed.
+  False positives: IPv6 expanded form, port leading zeros, empty
+  recipient list, lowercase accented translate language names.
+- Encoding/runtime: ascii85/base85, rot47, UTF-32, CSS 6-digit escapes,
+  brotli/zstd/deflateRaw compression, shorter hex candidates, byte/
+  char-code tables scanned and redacted, interleaved token-fragment
+  subsequence joins, many-leaf performance (3.7s -> ~0.1s), approval
+  self-approval homoglyph aliases, CLI agentDid redaction, env policy
+  refused with --demo, batch-cap env validated in every mode, --recover
+  backs up only recoverable logs, egress estimate counts lone
+  surrogates and structural characters.
+- Tests: 238 -> 242.
+
 ## Unreleased — dig loop round 13 (homoglyph keys, spend synonyms, audit poison)
 - Encoding: double HTML-entity/unicode-escape, lowercase + hex base32,
   spaced rot13/Caesar/Atbash/reverse mnemonic phrases, segment-subsequence

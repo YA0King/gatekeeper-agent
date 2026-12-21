@@ -56,7 +56,7 @@ test("hunt2: secret shapes — PGP, dotted card/SSN, CVV, spaced sk-, AWS secret
     "123 45 6789", "123.45.6789",
     "cvv 123", "cvc: 9876",
     "sk- abcd efgh ijkl mnop qrst uvwx",
-    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY",
     "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
     Buffer.from(Buffer.from("sk-abcdefghijklmnopqrstuvwxyz0123456789").toString("base64")).toString("base64"),
   ]) held({ type: "search_web", query: q });

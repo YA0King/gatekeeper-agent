@@ -197,7 +197,7 @@ export class AuditLog {
         // Stale lock: steal atomically via rename — only one stealer wins,
         // the loser must not delete the winner's fresh lock.
         try {
-          const lockAge = Date.now() - statSync(lockPath).mtimeMs;
+          const lockAge = Date.now() - lstatSync(lockPath).mtimeMs;
           if (lockAge > 30_000 || lockAge < -60_000) { // future-mtime lock would DoS forever
             const trash = lockPath + ".stale." + randomBytes(6).toString("hex");
             renameSync(lockPath, trash);
@@ -330,12 +330,12 @@ export class AuditLog {
     };
     const entry = {
       seq: this.entries.length, ts: new Date().toISOString(),
-      agentDid: typeof agentDid === "string" && agentDid ? redact(agentDid.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "")) : "offline:no-did",
+      agentDid: typeof agentDid === "string" && agentDid ? redact(agentDid.slice(0, 256).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "")) : "offline:no-did",
       action: (() => { const r = jsonSafe(redact(action)); const j = JSON.stringify(r) ?? "";
         return Buffer.byteLength(j, "utf8") > 65_536 ? { __gatekeeper_truncated: true, bytes: Buffer.byteLength(j, "utf8"), type: typeof r?.type === "string" ? r.type.slice(0, 64) : "unknown" } : r; })(),
       actionDigest: actionDigest(action),
       decision: DECISIONS.has(decision) ? decision : "require_approval",
-      reasons: jsonSafe(redact(Array.isArray(reasons) ? reasons : [])),
+      reasons: jsonSafe(redact((Array.isArray(reasons) ? reasons : []).slice(0, 50).map((r) => r.slice(0, 512)))),
       approver: typeof approver === "string"
         ? (redact(approver) !== approver ? "[REDACTED]"
           : approver.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "").slice(0, 200)) : null,
@@ -589,8 +589,16 @@ export class AuditLog {
 export function fileAnchorSink(path) {
   if (typeof path !== "string" || !path) throw new TypeError("anchor path must be a non-empty string");
   return {
-    put(cp) {
-      if (!cp || typeof cp.head !== "string" || !Number.isInteger(cp.entries) || cp.entries < 0)
+    put(cpIn) {
+      // Whitelist + snapshot once: extra fields / flipping getters /
+      // toJSON must not write secrets into a possibly-public anchor log.
+      const cp = {};
+      if (cpIn && typeof cpIn === "object") for (const k of ["head","entries","headMac","exportedAt","keyed"])
+        if (k in cpIn) cp[k] = cpIn[k];
+      if (!/^[0-9a-f]{64}$/.test(cp.head || "") || !Number.isSafeInteger(cp.entries) || cp.entries < 0
+          || (cp.headMac !== undefined && !/^[0-9a-f]{64}$/.test(cp.headMac || ""))
+          || (cp.exportedAt !== undefined && (typeof cp.exportedAt !== "string" || cp.exportedAt.length > 64 || Number.isNaN(Date.parse(cp.exportedAt))))
+          || (cp.keyed !== undefined && typeof cp.keyed !== "boolean"))
         throw new TypeError("anchor checkpoint malformed (refusing to write)");
       if (existsSync(path)) {
         const lst = lstatSync(path);
@@ -621,8 +629,9 @@ export function readAnchors(path) {
   return readRegularSync(path).replace(/^\uFEFF/, "").split("\n").filter((l) => l.trim())
     .map((l, i) => {
       let x; try { x = parseActionJson(l); } catch { throw new Error(`anchor file corrupt at line ${i + 1} (fail-closed)`); }
-      if (!x || typeof x.head !== "string" || !Number.isInteger(x.entries) || x.entries < 0)
+      if (!x || !/^[0-9a-f]{64}$/.test(x.head || "") || !Number.isSafeInteger(x.entries) || x.entries < 0)
         throw new Error(`anchor file malformed at line ${i + 1} (fail-closed)`);
-      return x;
+      const clean = {}; for (const k of ["head","entries","headMac","exportedAt","keyed"]) if (k in x) clean[k] = x[k];
+      return clean;
     });
 }

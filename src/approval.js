@@ -6,7 +6,7 @@
 // cannot be spent by another claiming the same approval.
 import { randomBytes } from "node:crypto";
 import { actionDigest, digestEqual } from "./audit.js";
-import { redact, snapshotAction, DEPTH_EXCEEDED, SNAPSHOT_ERROR } from "./policy.js";
+import { redact, snapshotAction, skeleton, DEPTH_EXCEEDED, SNAPSHOT_ERROR } from "./policy.js";
 
 // Approval digest binds the JSON-semantic form of the SNAPSHOT, on both
 // sides. Request used to digest the raw action while reserve digested
@@ -172,7 +172,7 @@ export class ApprovalStore {
     if (!p || !this._live(p, tNow)) return { ok: false, why: "unknown or expired approval" };
     if (p.approvedBy) return { ok: false, why: "already approved (approver cannot be swapped)" };
     if (typeof approver !== "string" || !approver.trim()) return { ok: false, why: "approver identity (string) required" };
-    const normId = (x) => String(x).normalize("NFKC").toLowerCase().replace(/[^a-z0-9]/g, "");
+    const normId = (x) => skeleton(String(x).normalize("NFKC")).toLowerCase().replace(/[^a-z0-9]/g, "");
     if (p.agentDid && (p.agentDid === approver.trim()
         || (normId(p.agentDid) && normId(p.agentDid) === normId(approver))))
       return { ok: false, why: "agent cannot approve its own action (self-approval, alias-normalized)" };

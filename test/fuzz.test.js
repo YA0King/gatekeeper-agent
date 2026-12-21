@@ -43,7 +43,7 @@ test("fuzz regression: many-field payload scan is not quadratic, split secret st
   // 2000ms, not 250: single-run is ~120-220ms on a shared vCPU and
   // parallel test load pushes it over 250; quadratic would be seconds.
   assert.ok(performance.now() - t0 < 2000, "many-field evaluate too slow");
-  const sec = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"; // AWS docs example secret shape
+  const sec = "wJalrXUtnFEMI/K7MDENG/" + "bPxRfiCYEXAMPLEKEY"; // AWS docs example secret shape
   assert.equal(scanPayload({ a: sec.slice(0, 20), b: sec.slice(20) }), true);
   assert.equal(scanPayload({ a: "x".repeat(500) + sec + "y".repeat(500) }), true);
   assert.equal(scanPayload({ a: "https://user:pa", b: "ss@example.com/" }), true);

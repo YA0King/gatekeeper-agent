@@ -82,10 +82,13 @@ export function egressBytesOf(snap, cap = Infinity) {
   const walk = (v) => {
     if (total > cap || ++nodes > 12000) { if (nodes > 12000) total = Math.max(total, cap + 1); return; }
     if (typeof v === "string") {
-      total += Buffer.byteLength(v, "utf8") + 2;
-      if (total <= cap && /[\x00-\x1f"\\]/.test(v))
-        for (const ch of v) { const c = ch.codePointAt(0);
-          if (c < 0x20) total += 5; else if (ch === '"' || ch === "\\") total += 1;
+      total += Buffer.byteLength(v, "utf8") + 3; // quotes + separator
+      if (total <= cap && /[\x00-\x1f"\\\ud800-\udfff]/.test(v))
+        for (let i = 0; i < v.length; i++) { const c = v.charCodeAt(i);
+          if (c < 0x20) total += 5;
+          else if (v[i] === '"' || v[i] === "\\") total += 1;
+          else if (c >= 0xd800 && c <= 0xdbff && !(v.charCodeAt(i + 1) >= 0xdc00 && v.charCodeAt(i + 1) <= 0xdfff)) total += 5; // lone surrogate: JSON \ud800 = 6 chars, counted 3 as utf8 replacement
+          else if (c >= 0xdc00 && c <= 0xdfff && !(v.charCodeAt(i - 1) >= 0xd800 && v.charCodeAt(i - 1) <= 0xdbff)) total += 5;
           if (total > cap) break; }
       return;
     }
@@ -93,11 +96,12 @@ export function egressBytesOf(snap, cap = Infinity) {
     // JSON that used to count as ~37 bytes (key names only).
     if (typeof v === "number") { total += String(v).length + 1; return; }
     if (typeof v === "boolean") { total += v ? 5 : 6; return; }
-    if (v === null) { total += 5; return; }
+    if (v === null || v === undefined) { total += 5; return; } // sparse holes egress as null
     if (typeof v === "bigint") { total += String(v).length + 1; return; }
+    if (v instanceof Date) { total += 27; return; } // ISO string egress
     if (!v || typeof v !== "object") return;
-    if (Array.isArray(v)) { for (const x of v) walk(x); return; }
-    for (const k of Object.keys(v)) { total += Buffer.byteLength(k, "utf8"); walk(v[k]); if (total > cap) return; }
+    if (Array.isArray(v)) { total += 2; for (const x of v) walk(x); return; }
+    total += 2; for (const k of Object.keys(v)) { walk(k); total += 1; walk(v[k]); if (total > cap) return; } // keys escape like values
   };
   try { walk(snap); } catch { return Infinity; }
   return total;
@@ -269,6 +273,10 @@ export function createGate(opts = {}) {
         if (egressEntry) { egressTotal -= egressEntry.bytes; egressEntry.bytes = 0; }
         return { decision: "deny", reasons: ["audit log unavailable (fail-closed: unlogged actions do not run)"], codes: ["AUDIT_UNAVAILABLE"] };
       }
+      { const done = now(); if (Number.isFinite(done)) { // slow audit must not age the reservation out of its window
+          if (spendEntry) { if (spendEntry.t <= done - 3_600_000 && spendQueue.indexOf(spendEntry) >= 0 && spendQueue.indexOf(spendEntry) < spendHead) spendTotal += spendEntry.amt; spendEntry.t = done; }
+          if (egressEntry) { if (egressEntry.t <= done - 60_000 && egressQueue.indexOf(egressEntry) >= 0 && egressQueue.indexOf(egressEntry) < egressHead) egressTotal += egressEntry.bytes; egressEntry.t = done; }
+          if (stamps.length) stamps[stamps.length - 1] = Math.max(stamps[stamps.length - 1], done); } }
       return redact({ ...verdict, ...(shadow ? { shadow } : {}), seq: entry.seq, hash: entry.hash, snapshotDigest: snapshotDigestOf(snap) });
     },
     // Pending-approval budget reservation: without it, N held actions can
@@ -417,6 +425,13 @@ async function main() {
     console.error(`[gatekeeper] unknown flag ${clean(arg)}\n${USAGE}`); return 2;
   }
   const fileMode = mode === "--verify" || mode === "--analytics" || mode === "--recover";
+  for (const capName of ["GATEKEEPER_MAX_ACTIONS_PER_MINUTE", "GATEKEEPER_MAX_EGRESS_BYTES_PER_MINUTE"]) {
+    const rawCap = process.env[capName];
+    if (rawCap !== undefined && (!/^\d+$/.test(rawCap) || !Number.isSafeInteger(Number(rawCap)))) {
+      console.error("[gatekeeper] " + capName + " must be a non-negative integer (validate whenever set, any mode)");
+      return 2;
+    }
+  }
   if (fileMode && jsonOut) { console.error("[gatekeeper] --json does not apply to --verify/--analytics/--recover (output is already JSON)"); return 2; }
   if (mode === "--demo" && policyPath !== null) { console.error("[gatekeeper] --policy does not apply to --demo (demo policy is fixed)"); return 2; }
   if (extra.length || (!fileMode && file !== undefined) || (file && second && !second.literal && file.startsWith("--"))) {
@@ -465,6 +480,7 @@ async function main() {
   const policySource = policyPath ?? (process.env.GATEKEEPER_POLICY !== undefined ? process.env.GATEKEEPER_POLICY : null);
   if (policySource !== null) {
     if (fileMode) { console.error("[gatekeeper] --policy/GATEKEEPER_POLICY does not apply to --verify/--analytics/--recover"); return 2; }
+    if (mode === "--demo") { console.error("[gatekeeper] --policy/GATEKEEPER_POLICY does not apply to --demo (demo policy is fixed)"); return 2; }
     if (!String(policySource).trim()) { console.error("[gatekeeper] GATEKEEPER_POLICY is set but empty (unset it or give a path)"); return 2; }
     try {
       const fs = await import("node:fs");
@@ -493,6 +509,11 @@ async function main() {
   if (mode === "--verify") { const v = log.verify(); out(JSON.stringify(v, null, 2)); return v.ok ? 0 : 4; }
   if (mode === "--analytics") { const a = log.analytics(); out(JSON.stringify(a, null, 2)); return a.chainValid ? 0 : 4; }
   if (mode === "--recover") {
+    if (!log.corrupt?.incompleteTail) {
+      console.error("[gatekeeper] recover refused (log is not a crash-interrupted tail; no backup made)");
+      out(JSON.stringify({ ok: false, why: "not a crash-interrupted tail (no backup made)" }, null, 2));
+      return 4;
+    }
     // Operator crash recovery: back the file up first, then truncate
     // ONLY a partial final line whose complete prefix verifies.
     const fs = await import("node:fs");
@@ -591,7 +612,7 @@ async function main() {
     else if (v.decision === "require_approval") worst = Math.max(worst, 3);
     const type = clean(redact(String(action?.type ?? "unknown"))).slice(0, 64);
     if (jsonOut) out(JSON.stringify({ type, decision: v.decision, codes: v.codes, reasons: v.reasons, seq: v.seq ?? null,
-      identity: identity.mode, authenticated: identity.authenticated, identitySource: identity.source, agentDid: identity.agentDid }));
+      identity: identity.mode, authenticated: identity.authenticated, identitySource: identity.source, agentDid: identity.agentDid ? redact(identity.agentDid) : null }));
     else out(`${v.decision.toUpperCase().padEnd(17)} ${type} — ${v.reasons.join("; ")} (seq ${v.seq ?? "-"})`);
   }
   if (batchUnprinted) out(JSON.stringify({ suppressed: batchUnprinted, codes: ["VELOCITY_LIMIT"], note: "batch cap exceeded; further actions counted, not individually gated/printed" }));
