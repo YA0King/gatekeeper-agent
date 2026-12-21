@@ -1,11 +1,61 @@
 // Human approval bound to the exact action digest: approving action A can
 // never execute action B (TOCTOU / bait-and-switch), tokens are single-use
-// and expire. The executor must call consume() with the action it will run.
+// and expire. The executor must call consume()/reserve() and execute the
+// frozen result.action copy, never its own mutable original.
 // Optionally bind to an agent identity too, so a token issued for one agent
 // cannot be spent by another claiming the same approval.
 import { randomBytes } from "node:crypto";
 import { actionDigest, digestEqual } from "./audit.js";
-import { redact } from "./policy.js";
+import { redact, snapshotAction, DEPTH_EXCEEDED, SNAPSHOT_ERROR } from "./policy.js";
+
+// Approval digest binds the JSON-semantic form of the SNAPSHOT, on both
+// sides. Request used to digest the raw action while reserve digested
+// the snapshot: depth>32 (snapshot truncation marker), shared refs
+// (canonical $ref vs JSON-expanded copies) and undefined keys (dropped
+// by JSON transport between request and reserve) all burned the token
+// for the identical action. Normalizing snapshot -> JSON form (drop
+// undefined props, undefined/NaN/Infinity array+value -> null, expand
+// shared refs, Date -> ISO string) makes request/reserve/JSON-roundtrip
+// agree, while every JSON-distinguishable difference still changes the
+// digest. BigInt keeps its canonical tag (JSON transport of a BigInt
+// is impossible, so a presented number/string must NOT match it).
+function jsonNormalize(v, ancestors = new Set(), budget = { n: 0 }) {
+  // DAG expansion budget: snapshot keeps shared refs shared, but JSON
+  // form expands them per path — depth-22 shared refs expanded to
+  // 4M nodes / 655MB. Past budget, approvalDigest falls back to the
+  // canonical $ref digest (bounded, same on both sides).
+  if (++budget.n > 12000) throw new TypeError("json expansion budget exceeded");
+  if (v === undefined) return null;
+  if (typeof v === "number") return Number.isFinite(v) ? (Object.is(v, -0) ? 0 : v) : null;
+  if (v === null || typeof v !== "object") return v; // string/bool/bigint
+  if (v instanceof Date) return v.toISOString();
+  if (ancestors.has(v)) throw new TypeError("cyclic snapshot");
+  ancestors.add(v);
+  try {
+    if (Array.isArray(v)) return Array.from({ length: v.length }, (_, i) => jsonNormalize(v[i], ancestors, budget));
+    const out = {};
+    for (const k of Object.keys(v)) if (v[k] !== undefined) out[k] = jsonNormalize(v[k], ancestors, budget);
+    return out;
+  } finally { ancestors.delete(v); }
+}
+function hasMarker(v, seen = new WeakSet()) {
+  if (v === DEPTH_EXCEEDED || v === SNAPSHOT_ERROR) return true;
+  if (!v || typeof v !== "object" || seen.has(v)) return false;
+  seen.add(v);
+  if (Object.hasOwn(v, "__gatekeeper_budget_exceeded")) return true;
+  return Object.values(v).some((x) => hasMarker(x, seen));
+}
+function approvalDigest(value) {
+  const bound = snapshotAction(value);
+  // Marker/truncated snapshots collide across different actions (Map
+  // contents, functions, depth>32 leaves): refuse to bind an approval
+  // to a form that does not distinguish the action.
+  if (hasMarker(bound)) throw new TypeError("action contains un-snapshotable/truncated content (fail-closed)");
+  let digest;
+  try { digest = actionDigest(jsonNormalize(bound)); }
+  catch { digest = actionDigest(bound); } // cyclic: JSON round-trip impossible anyway; canonical $ref form
+  return { bound, digest };
+}
 
 export class ApprovalStore {
   // opts: { ttlMs, clockSkewMs, reserveTtlMs, now } — now is injectable for
@@ -14,47 +64,121 @@ export class ApprovalStore {
   // everywhere, never local-time strings). Skew defaults to 30s and is
   // capped at 5min so it can never quietly become a second TTL.
   constructor(ttlMs = 5 * 60 * 1000, opts = {}) {
-    if (ttlMs && typeof ttlMs === "object") { opts = ttlMs; ttlMs = opts.ttlMs ?? 5 * 60 * 1000; }
+    opts = opts ?? {};
+    if (ttlMs && typeof ttlMs === "object") { opts = { ...ttlMs, ...opts }; ttlMs = opts.ttlMs ?? 5 * 60 * 1000; }
+    if (typeof opts !== "object" || Array.isArray(opts)) throw new TypeError("ApprovalStore opts must be an object (config fail-closed)");
+    if (!Number.isFinite(ttlMs) || ttlMs <= 0) throw new TypeError("ttlMs must be a positive finite number (config fail-closed)");
+    if (opts.now !== undefined && typeof opts.now !== "function") throw new TypeError("now must be a function (config fail-closed)");
+    for (const k of ["clockSkewMs","reserveTtlMs","maxPending"])
+      if (opts[k] !== undefined && (!Number.isFinite(opts[k]) || opts[k] < 0)) throw new TypeError(k + " must be a non-negative finite number");
+    // Counts/durations are integers: fractional config throws instead of
+    // rounding in an unchosen direction. Upper bounds below are CAPS,
+    // documented rather than thrown (existing contract): ttlMs caps at
+    // 24h, clockSkewMs at 5min, reserveTtlMs at 1h, maxPending at 1e6 —
+    // a larger value is clamped to the cap, never widened past it.
+    for (const [k, v] of [["ttlMs", ttlMs], ["clockSkewMs", opts.clockSkewMs], ["reserveTtlMs", opts.reserveTtlMs], ["maxPending", opts.maxPending]])
+      if (v !== undefined && !Number.isInteger(v)) throw new TypeError(k + " must be an integer (config fail-closed: fractional values are not rounded)");
+    if (typeof opts === "object") for (const k of Object.keys(opts))
+      if (!["ttlMs","clockSkewMs","reserveTtlMs","maxPending","now"].includes(k))
+        throw new TypeError(`unknown ApprovalStore option '${k.slice(0, 64)}' (config fail-closed)`);
     const sane = (v, dflt, cap) => (Number.isFinite(v) && v > 0 ? Math.min(v, cap) : dflt);
     this.ttlMs = sane(ttlMs, 5 * 60 * 1000, 24 * 60 * 60 * 1000);
     this.clockSkewMs = Math.min(Math.max(Number.isFinite(opts.clockSkewMs) ? opts.clockSkewMs : 30_000, 0), 5 * 60 * 1000);
-    this.reserveTtlMs = sane(opts.reserveTtlMs, 60_000, 60 * 60 * 1000);
-    this.maxPending = sane(opts.maxPending, 10_000, 1_000_000);
-    this.now = typeof opts.now === "function" ? opts.now : () => Date.now();
+    // Explicit zero is honored, never silently widened to the default:
+    // maxPending 0 = no pending approvals accepted; reserveTtlMs 0 =
+    // reservation lapses immediately (past clock-skew tolerance).
+    this.reserveTtlMs = opts.reserveTtlMs === 0 ? 0 : sane(opts.reserveTtlMs, 60_000, 60 * 60 * 1000);
+    this.maxPending = opts.maxPending === 0 ? 0 : sane(opts.maxPending, 10_000, 1_000_000);
+    const rawNow = typeof opts.now === "function" ? opts.now : () => Date.now();
+    // A string/Infinity/NaN clock silently made tokens immortal or
+    // unapprovable and unprunable: validate every reading, fail closed.
+    this.now = () => { const t = rawNow(); if (!Number.isFinite(t)) throw new TypeError("ApprovalStore clock returned non-finite time (fail-closed)"); return t; };
     this.pending = new Map(); this.reserved = new Map();
+    this._perAgent = new Map(); // pending+reserved count per agentDid (quota check is O(1), not a full scan)
   }
+  _countAgent(agentDid, delta) {
+    if (!agentDid) return;
+    const n = (this._perAgent.get(agentDid) || 0) + delta;
+    if (n <= 0) this._perAgent.delete(agentDid); else this._perAgent.set(agentDid, n);
+  }
+  _delPending(id) { const p = this.pending.get(id); if (p) { this.pending.delete(id); this._countAgent(p.agentDid, -1); } }
+  _delReserved(id) { const r = this.reserved.get(id); if (r) { this.reserved.delete(id); this._countAgent(r.token.agentDid, -1); } }
+  // Opportunistic expiry (M3): reads also clean up, not only request().
+  // Front-prune is amortized (insertion order ~ expiry order); a throttled
+  // full prune catches rollback-reinserted tokens out of order.
+  _pruneExpired(t = null) {
+    if (t === null) { try { t = this.now(); } catch { return; } }
+    // Only EXPIRED tokens prune. A not-yet-valid token (clock rolled
+    // back past issuedAt-skew) is kept: deleting it would let a clock
+    // jump destroy live approvals, and it becomes usable again once
+    // the clock is corrected.
+    for (const [k, p] of this.pending) { if (!this._expired(p, t)) break; this._delPending(k); }
+    for (const [k, r] of this.reserved) { if (t <= r.deadline + this.clockSkewMs) break; this._delReserved(k); }
+    if (t - (this._lastFullPrune || 0) > 1000) {
+      this._lastFullPrune = t;
+      for (const [k, p] of this.pending) if (this._expired(p, t)) this._delPending(k);
+      for (const [k, r] of this.reserved) if (t > r.deadline + this.clockSkewMs) this._delReserved(k);
+    }
+  }
+  get size() { this._pruneExpired(); return this.pending.size + this.reserved.size; }
+  pendingCount() { this._pruneExpired(); return this.pending.size; }
   // context (optional but recommended): { policyVersion/digest, sessionId,
   // purpose, allowlistVersion... } bound by digest at request time; reserve
   // must present the identical context. An approval granted under one
   // policy/session can never be spent under another.
   request(action, agentDid = null, context = null) {
-    // Bound memory: prune expired, refuse beyond cap (approval-flood DoS).
-    // Cap counts pending + reserved together; prune expired both.
-    for (const [k, p] of this.pending) if (!this._live(p)) this.pending.delete(k);
-    for (const [k, r] of this.reserved) if (this.now() > r.deadline + this.clockSkewMs) this.reserved.delete(k);
-    if (this.pending.size + this.reserved.size >= this.maxPending)
-      throw new Error("too many pending approvals (fail-closed)");
     if (agentDid !== null && agentDid !== undefined && (typeof agentDid !== "string" || !agentDid.trim()))
       throw new TypeError("agentDid must be a non-empty string when provided");
+    // Digest FIRST: getters in the action run here, before any cap
+    // accounting, so recursive request() calls cannot sneak past it.
+    // Snapshot-then-digest, same form reserve() computes (see above).
+    // A hostile Proxy (throwing ownKeys/getPrototypeOf traps) must not
+    // throw through the caller: fail closed as {ok:false} (callers
+    // checking typeof id === "string" see the refusal, never a token).
+    let digest, contextDigest;
+    try {
+      digest = approvalDigest(action).digest;
+      contextDigest = context == null ? null : approvalDigest(context).digest;
+    } catch { return { ok: false, why: "action could not be snapshotted/digested (fail-closed)" }; }
+    this._pruneExpired();
+    if (this.pending.size + this.reserved.size >= this.maxPending)
+      throw new Error("too many pending approvals (fail-closed)");
+    if (agentDid) { // per-agent quota: one flooder must not starve everyone
+      const perAgent = Math.max(10, Math.ceil(this.maxPending / 10));
+      if ((this._perAgent.get(agentDid.trim()) || 0) >= perAgent) throw new Error("too many pending approvals for this agent (fail-closed)");
+    }
     const id = randomBytes(16).toString("hex");
-    const issuedAt = this.now();
+    const issuedAt = this.now(); // caller clock may re-enter request(): recheck quota after it
+    if (this.pending.size + this.reserved.size >= this.maxPending)
+      throw new Error("too many pending approvals (fail-closed)");
+    if (agentDid && (this._perAgent.get(agentDid.trim()) || 0) >= Math.max(10, Math.ceil(this.maxPending / 10)))
+      throw new Error("too many pending approvals for this agent (fail-closed)");
+    const storedDid = typeof agentDid === "string" ? agentDid.trim() : null; // store trimmed: " did:x " and "did:x" are one agent for quota/binding
     this.pending.set(id, {
-      digest: actionDigest(action), // full-parameter canonical digest
-      contextDigest: context == null ? null : actionDigest(context),
-      agentDid: agentDid ?? null, rollbacks: 0,
+      digest, contextDigest,
+      agentDid: storedDid, rollbacks: 0, failedReserves: 0,
       issuedAt, expires: issuedAt + this.ttlMs, approvedBy: null,
     });
+    this._countAgent(storedDid, 1);
     return id;
   }
-  _live(p) { const t = this.now(); return t >= p.issuedAt - this.clockSkewMs && t <= p.expires + this.clockSkewMs; }
+  _live(p, t = null) { if (t === null) t = this.now(); return t >= p.issuedAt - this.clockSkewMs && t <= p.expires + this.clockSkewMs; }
+  _expired(p, t = null) { return (t === null ? this.now() : t) > p.expires + this.clockSkewMs; }
+  _notYetValid(p, t = null) { return (t === null ? this.now() : t) < p.issuedAt - this.clockSkewMs; }
   approve(id, approver) {
+    let tNow; try { tNow = this.now(); } catch { return { ok: false, why: "clock returned non-finite time (fail-closed)", retryable: true }; }
     const p = this.pending.get(id);
-    if (!p || !this._live(p)) return { ok: false, why: "unknown or expired approval" };
+    if (p && this._notYetValid(p, tNow)) return { ok: false, why: "approval not yet valid (clock skew — retry after clock sync)", retryable: true };
+    if (!p || !this._live(p, tNow)) return { ok: false, why: "unknown or expired approval" };
     if (p.approvedBy) return { ok: false, why: "already approved (approver cannot be swapped)" };
     if (typeof approver !== "string" || !approver.trim()) return { ok: false, why: "approver identity (string) required" };
-    if (p.agentDid && digestEqual(p.agentDid, approver.trim())) return { ok: false, why: "agent cannot approve its own action (self-approval)" };
-    p.approvedBy = /Bearer\s|sk-|AKIA|gh[pousr]_|xox[baprs]-|-----BEGIN/.test(approver)
-      ? "[REDACTED]" : approver.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 200);
+    const normId = (x) => String(x).normalize("NFKC").toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (p.agentDid && (p.agentDid === approver.trim()
+        || (normId(p.agentDid) && normId(p.agentDid) === normId(approver))))
+      return { ok: false, why: "agent cannot approve its own action (self-approval, alias-normalized)" };
+    const cleaned = approver.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "").trim();
+    if (!cleaned) return { ok: false, why: "approver identity empty after control-character cleaning" };
+    p.approvedBy = redact(approver) !== approver ? "[REDACTED]" : cleaned.slice(0, 200);
     return { ok: true };
   }
   // Atomic single-use: the token is claimed (deleted) synchronously before
@@ -70,49 +194,109 @@ export class ApprovalStore {
   // nor rolled back within reserveTtlMs burns the token — ambiguity about
   // whether the action ran must never make the token reusable.
   reserve(id, action, agentDid = null, context = null) {
+    let tNow; try { tNow = this.now(); } catch { return { ok: false, why: "clock returned non-finite time (fail-closed)", retryable: true }; }
     const p = this.pending.get(id);
     if (!p) return { ok: false, why: "unknown approval" };
     // All validation is synchronous (no await), so validate-then-claim is
     // still atomic in-process. Not-yet-approved / wrong-agent attempts do
     // NOT burn the token (griefing); digest probing DOES burn it.
-    if (!this._live(p)) { this.pending.delete(id); return { ok: false, why: "approval expired" }; }
+    // Clock rollback (not-yet-valid) must NOT delete the token: report a
+    // retryable clock-skew error and keep it for when the clock is fixed.
+    if (this._notYetValid(p, tNow)) return { ok: false, why: "approval not yet valid (clock skew — retry after clock sync)", retryable: true };
+    if (!this._live(p, tNow)) { this._delPending(id); return { ok: false, why: "approval expired" }; }
     if (!p.approvedBy) return { ok: false, why: "not approved by a human" };
-    if (p.agentDid && (typeof agentDid !== "string" || !digestEqual(p.agentDid, agentDid)))
-      return { ok: false, why: "agent identity does not match approval" };
-    if (p.contextDigest) {
-      let cd = null; try { cd = context == null ? null : actionDigest(context); } catch {}
-      if (!cd || !digestEqual(cd, p.contextDigest))
-        return { ok: false, why: "approval context does not match (policy/session/purpose binding)" };
-    }
-    let d;
-    try { d = actionDigest(action); } catch { return { ok: false, why: "action digest failed (fail-closed)" }; }
-    this.pending.delete(id); // atomic claim
-    if (!digestEqual(d, p.digest))
-      return { ok: false, why: "action does not match approved digest (token burned)" };
-    const reservationId = randomBytes(16).toString("hex");
-    this.reserved.set(reservationId, { token: p, deadline: this.now() + this.reserveTtlMs });
-    return { ok: true, reservationId, approver: p.approvedBy };
+    // Wrong-agent/context attempts do not burn immediately (griefing),
+    // but unlimited probing of the context binding must not be free:
+    // 5 failures burn the token.
+    const failProbe = (why) => {
+      if (++p.failedReserves >= 5) { this._delPending(id); return { ok: false, why: why + " (token burned after repeated failed reserves)" }; }
+      return { ok: false, why };
+    };
+    if (p.agentDid && (typeof agentDid !== "string" || !digestEqual(p.agentDid, agentDid.trim())))
+      return failProbe("agent identity does not match approval");
+    // Getter reentrancy: context/action getters run below, BEFORE the
+    // claim. A getter that re-enters reserve() for the same token used
+    // to complete a full inner reservation, after which the outer call
+    // claimed again — two reservations, two commits, one approval.
+    // The in-flight flag refuses the inner call (without burning the
+    // token or counting a probe), and the pending-identity recheck
+    // after snapshotting catches any other claim path.
+    if (p._reserving) return { ok: false, why: "reserve reentrancy refused (fail-closed)" };
+    p._reserving = true;
+    try {
+      if (p.contextDigest) {
+        let cd = null; try { cd = context == null ? null : approvalDigest(context).digest; } catch {}
+        if (!cd || !digestEqual(cd, p.contextDigest))
+          return failProbe("approval context does not match (policy/session/purpose binding)");
+      }
+      // Snapshot FIRST (getters run once), digest the snapshot, and hand
+      // back that frozen copy: the executor must run result.action, so
+      // mutating the caller's original after approval cannot reopen
+      // TOCTOU even when ApprovalStore is used standalone.
+      let bound, d;
+      try { ({ bound, digest: d } = approvalDigest(action)); }
+      catch { return { ok: false, why: "action digest failed (fail-closed)" }; }
+      if (this.pending.get(id) !== p)
+        return { ok: false, why: "approval already claimed (fail-closed)" };
+      // Getter side effects may have advanced the clock past expiry
+      // during snapshotting: re-read and re-judge liveness before
+      // issuing a reservation the executor would run on.
+      let t2; try { t2 = this.now(); } catch { return { ok: false, why: "clock returned non-finite time (fail-closed)", retryable: true }; }
+      if (!Number.isFinite(t2)) return { ok: false, why: "clock returned non-finite time (fail-closed)", retryable: true };
+      if (this._notYetValid(p, t2)) return { ok: false, why: "approval not yet valid (clock skew — retry after clock sync)", retryable: true };
+      if (!this._live(p, t2)) { this._delPending(id); return { ok: false, why: "approval expired" }; }
+      tNow = t2;
+      let deadline;
+      try { deadline = tNow + this.reserveTtlMs; }
+      catch { return { ok: false, why: "clock returned non-finite time (fail-closed)", retryable: true }; }
+      this.pending.delete(id); // atomic claim (count carries over to reserved)
+      if (!digestEqual(d, p.digest)) { this._countAgent(p.agentDid, -1);
+        return { ok: false, why: "action does not match approved digest (token burned)" }; }
+      const reservationId = randomBytes(16).toString("hex");
+      this.reserved.set(reservationId, { token: p, deadline, action: bound });
+      return { ok: true, reservationId, approver: p.approvedBy, action: bound };
+    } finally { p._reserving = false; }
   }
   commit(reservationId) {
     const r = this.reserved.get(reservationId);
     if (!r) return { ok: false, why: "unknown reservation" };
-    this.reserved.delete(reservationId);
-    if (this.now() > r.deadline + this.clockSkewMs || !this._live(r.token))
-      return { ok: false, why: "reservation lapsed or approval expired (token burned; reconcile manually)" };
-    return { ok: true, approver: r.token.approvedBy };
+    // now() is caller-supplied: a reentrant commit/rollback from inside
+    // the clock callback used to settle the same reservation twice
+    // (double ok / two re-issued ids). The settling flag refuses the
+    // inner call; the outer call remains the single settler.
+    if (r._settling) return { ok: false, why: "commit/rollback reentrancy refused (fail-closed)" };
+    r._settling = true;
+    try {
+      let tNow; try { tNow = this.now(); } catch { return { ok: false, why: "clock returned non-finite time (fail-closed)", retryable: true }; }
+      if (this._notYetValid(r.token, tNow)) return { ok: false, why: "approval not yet valid (clock skew — retry after clock sync)", retryable: true }; // keep the reservation
+      const lapsed = tNow > r.deadline + this.clockSkewMs || !this._live(r.token, tNow);
+      this._delReserved(reservationId);
+      if (lapsed)
+        return { ok: false, why: "reservation lapsed or approval expired (token burned; reconcile manually)" };
+      return { ok: true, approver: r.token.approvedBy, action: r.action };
+    } finally { r._settling = false; }
   }
   rollback(reservationId) {
     const r = this.reserved.get(reservationId);
     if (!r) return { ok: false, why: "unknown reservation" };
-    this.reserved.delete(reservationId);
-    if (this.now() > r.deadline + this.clockSkewMs || !this._live(r.token))
-      return { ok: false, why: "reservation lapsed or approval expired (token burned)" };
-    if ((r.token.rollbacks = (r.token.rollbacks || 0) + 1) > 3)
-      return { ok: false, why: "rollback limit exceeded (token burned)" };
-    // Re-issue under a fresh id so a leaked old id stays dead.
-    const id = randomBytes(16).toString("hex");
-    this.pending.set(id, r.token);
-    return { ok: true, id };
+    if (r._settling) return { ok: false, why: "commit/rollback reentrancy refused (fail-closed)" };
+    r._settling = true;
+    try {
+      let tNow; try { tNow = this.now(); } catch { return { ok: false, why: "clock returned non-finite time (fail-closed)", retryable: true }; }
+      if (this._notYetValid(r.token, tNow)) return { ok: false, why: "approval not yet valid (clock skew — retry after clock sync)", retryable: true }; // keep the reservation
+      const lapsed = tNow > r.deadline + this.clockSkewMs || !this._live(r.token, tNow);
+      this.reserved.delete(reservationId); // count carries back to pending on re-issue
+      if (lapsed) { this._countAgent(r.token.agentDid, -1);
+        return { ok: false, why: "reservation lapsed or approval expired (token burned)" }; }
+      if ((r.token.rollbacks = (r.token.rollbacks || 0) + 1) > 3) { this._countAgent(r.token.agentDid, -1);
+        return { ok: false, why: "rollback limit exceeded (token burned)" }; }
+      if (this.pending.size + this.reserved.size >= this.maxPending) { this._countAgent(r.token.agentDid, -1);
+        return { ok: false, why: "pending approval cap reached during rollback (token burned)" }; }
+      // Re-issue under a fresh id so a leaked old id stays dead.
+      const id = randomBytes(16).toString("hex");
+      this.pending.set(id, r.token);
+      return { ok: true, id };
+    } finally { r._settling = false; }
   }
   // One-shot convenience: reserve + commit. A failed validation burns the
   // token exactly as before.

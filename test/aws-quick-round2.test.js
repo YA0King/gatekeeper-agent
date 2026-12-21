@@ -16,8 +16,10 @@ test("round2: redirect following held without per-hop contract, all spellings", 
   held({ type: "fetch", url: "https://example.com", maxRedirects: 5 });
   held({ type: "fetch", url: "https://example.com", maxRedirects: "3" });
   held({ type: "fetch", url: "https://example.com", params: { redirect: "follow" } });
-  held({ type: "fetch", url: "https://example.com", maxRedirects: 99, redirectContract: "regate-each-hop-v1" });
-  allowed({ type: "fetch", url: "https://example.com", maxRedirects: 3, redirectContract: "regate-each-hop-v1" });
+  // Contract is a trusted-policy declaration, never action self-declared.
+  held({ type: "fetch", url: "https://example.com", maxRedirects: 3, redirectContract: "regate-each-hop-v1" });
+  held({ type: "fetch", url: "https://example.com", maxRedirects: 99 }, { ...pol, redirectContract: "regate-each-hop-v1" });
+  allowed({ type: "fetch", url: "https://example.com", maxRedirects: 3 }, { ...pol, redirectContract: "regate-each-hop-v1" });
   allowed({ type: "fetch", url: "https://example.com", followRedirects: false });
 });
 

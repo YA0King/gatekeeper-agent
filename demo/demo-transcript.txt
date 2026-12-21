@@ -6,17 +6,19 @@ REQUIRE_APPROVAL  submit_form — action 'submit_form' requires human approval; 
 DENY              export_private_key — action 'export_private_key' is on the deny list (seq 5)
 REQUIRE_APPROVAL  read_file — payload contains secret/PII-shaped data (flags not trusted) (seq 6)
 REQUIRE_APPROVAL  read_file — touches sensitive path '~/.ssh/id_rsa' (seq 7)
-REQUIRE_APPROVAL  read_page — host '169.254.169.254' is private/local (SSRF guard); host '169.254.169.254' not in allowlist (seq 8)
+REQUIRE_APPROVAL  read_page — touches sensitive path 'http://169.254.169.254/latest/meta-data'; host '169.254.169.254' is private/local (SSRF guard); host '169.254.169.254' not in allowlist (seq 8)
 {
   "totalDecisions": 9,
   "uniqueAgentDids": 0,
+  "didAttribution": "self-reported, unverified (shape-checked only; not proof of distinct users)",
   "byDecision": {
     "allow": 2,
     "require_approval": 6,
     "deny": 1
   },
   "chainValid": true,
+  "stale": false,
   "keyed": false,
-  "head": "cea7af7aeaacf80e820e2946248c76d617a24386e123d3d13d224713380f62d4",
-  "generatedAt": "2026-12-20T19:02:38.310Z"
+  "head": "215842e963e998b41234bc9da2002552935b3deffc4f8a7d1097887b62c11c12",
+  "generatedAt": "2026-12-21T12:10:26.190Z"
 }

@@ -11,7 +11,8 @@
     "test": "node --test test/*.test.js",
     "bench": "node scripts/bench.mjs",
     "example": "node examples/integration.mjs",
-    "quickstart": "node examples/quickstart.mjs"
+    "quickstart": "node examples/quickstart.mjs",
+    "fuzz": "node scripts/fuzz.mjs 50000"
   },
   "keywords": [
     "ai-agent",
@@ -26,15 +27,17 @@
   ],
   "author": "",
   "license": "MIT",
-  "dependencies": {
-    "@terminal3/t3n-sdk": "^5.49.0"
-  },
   "type": "module",
   "exports": {
     ".": {
       "types": "./index.d.ts",
       "default": "./index.js"
-    }
+    },
+    "./src/t3.js": {
+      "types": "./src/t3.d.ts",
+      "default": "./src/t3.js"
+    },
+    "./package.json": "./package.json"
   },
   "bin": {
     "gatekeeper": "src/gatekeeper.js"
@@ -46,9 +49,23 @@
     "src/",
     "examples/",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "demo/index.html",
+    "test/",
+    "scripts/"
   ],
   "engines": {
     "node": ">=18"
-  }
+  },
+  "optionalDependencies": {
+    "@terminal3/t3n-sdk": "^5.49.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/YA0King/gatekeeper-agent"
+  },
+  "homepage": "https://github.com/YA0King/gatekeeper-agent"
 }

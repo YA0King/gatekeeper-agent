@@ -4,9 +4,12 @@
 //        node src/gatekeeper.js --demo
 //        node src/gatekeeper.js --verify [audit.jsonl]
 //        node src/gatekeeper.js --analytics [audit.jsonl]
-import { evaluate, evaluateShadow, redact, snapshotAction, parseActionJson, DEFAULT_POLICY } from "./policy.js";
+import { existsSync, realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { randomBytes } from "node:crypto";
+import { evaluate, evaluateShadow, redact, snapshotAction, snapshotDigest, snapshotDigestOf, parseActionJson, spendAmountOf, DEFAULT_POLICY, POLICY_KEYS, isMalformedAllowlistEntry, isPrivateHost } from "./policy.js";
 import { AuditLog } from "./audit.js";
-import { bindIdentity } from "./t3.js";
+import { authenticateOnly } from "./t3.js";
 
 const AUDIT_PATH = process.env.GATEKEEPER_AUDIT || "audit.jsonl";
 
@@ -14,8 +17,25 @@ const AUDIT_PATH = process.env.GATEKEEPER_AUDIT || "audit.jsonl";
 // become an allow. Return values are redacted like log entries.
 // EXECUTOR CONTRACT: snapshot the action with snapshotAction() and execute
 // THAT frozen copy — executing the raw object reopens getter/mutation TOCTOU.
-export async function gate(rawAction, { policy = DEFAULT_POLICY, shadowPolicy = null, log, identity } = {}) {
-  const action = snapshotAction(rawAction); // one frozen copy decides + logs
+const GATE_OPTS = new Set(["policy","shadowPolicy","log","identity"]);
+const CREATE_GATE_OPTS = new Set([...GATE_OPTS, "maxActionsPerMinute","maxSpendUsdPerHour","maxEgressBytesPerMinute","now"]);
+export async function gate(rawAction, opts = {}) {
+  // Typo'd option (polciy, maxSpendUsdPerHou) must not silently fall back
+  // to defaults — that is how a spend cap quietly becomes unlimited.
+  let optsBad = false;
+  try { optsBad = opts != null && (typeof opts !== "object" || Object.keys(opts).some((k) => !GATE_OPTS.has(k))); }
+  catch { return { decision: "deny", reasons: ["gate options could not be inspected (fail-closed)"], codes: ["MALFORMED_CONFIG"] }; }
+  if (optsBad) {
+    try { await opts.log?.append({ agentDid: opts.identity?.agentDid, action: { type: "unknown" }, decision: "deny", reasons: ["unknown gate option (config fail-closed)"] }); } catch {}
+    return { decision: "deny", reasons: ["unknown gate option (config fail-closed: check for typos)"], codes: ["MALFORMED_CONFIG"] };
+  }
+  const { policy = DEFAULT_POLICY, shadowPolicy = null, log, identity } = opts ?? {};
+  let action;
+  try { action = snapshotAction(rawAction); } // one frozen copy decides + logs
+  catch { // hostile Proxy traps etc.: never throw at the caller, never allow
+    try { await log.append({ agentDid: identity?.agentDid, action: { type: "unknown" }, decision: "deny", reasons: ["action could not be snapshotted (fail-closed)"] }); } catch {}
+    return { decision: "deny", reasons: ["action could not be snapshotted (fail-closed)"], codes: ["SNAPSHOT_ERROR"] };
+  }
   let verdict;
   let shadow = null;
   try {
@@ -28,13 +48,17 @@ export async function gate(rawAction, { policy = DEFAULT_POLICY, shadowPolicy = 
     verdict = { decision: "require_approval", reasons: ["evaluation error (fail-closed)"], codes: ["EVAL_ERROR"] };
   }
   try {
-    const entry = log.append({
+    // Await: an async log adapter must complete (or fail) BEFORE any
+    // allow is returned — a pending Promise is not an audit entry.
+    const entry = await log.append({
       agentDid: identity?.agentDid,
-      action,
+      action: action && typeof action === "object" && !Array.isArray(action) ? action : { type: "unknown" },
       decision: verdict.decision,
       reasons: verdict.reasons,
     });
-    return redact({ ...verdict, ...(shadow ? { shadow } : {}), seq: entry.seq, hash: entry.hash });
+    if (!entry || entry.seq < 0 || !Number.isSafeInteger(entry.seq) || !/^[0-9a-f]{64}$/.test(entry.hash || ""))
+      throw new Error("audit append did not return a committed entry");
+    return redact({ ...verdict, ...(shadow ? { shadow } : {}), seq: entry.seq, hash: entry.hash, snapshotDigest: snapshotDigestOf(action) });
   } catch {
     return { decision: "deny", reasons: ["audit log unavailable (fail-closed: unlogged actions do not run)"], codes: ["AUDIT_UNAVAILABLE"] };
   }
@@ -47,48 +71,280 @@ export async function gate(rawAction, { policy = DEFAULT_POLICY, shadowPolicy = 
 // fields of ALLOWED actions only (held/denied spend never executed).
 // opts: { policy, shadowPolicy, log, identity, maxActionsPerMinute,
 //         maxSpendUsdPerHour, now } — now injectable for tests.
-export function createGate(opts = {}) {
-  const { maxActionsPerMinute = 60, maxSpendUsdPerHour = null, now = () => Date.now() } = opts;
-  const sane = (v, d) => (Number.isFinite(v) && v > 0 ? v : d);
-  const perMin = sane(maxActionsPerMinute, 60);
-  const spendCap = maxSpendUsdPerHour == null ? null : sane(maxSpendUsdPerHour, null);
-  const stamps = []; const spends = [];
-  const amountOf = (a) => {
-    let total = 0; const seen = new WeakSet();
-    const walk = (v, k, d) => {
-      if (d > 12 || !v || typeof v !== "object" || seen.has(v)) return;
-      seen.add(v);
-      for (const [kk, x] of Object.entries(v)) {
-        if (/amount|price|total|cost|charge/i.test(kk) && Number.isFinite(Number(x))) total += Math.abs(Number(x));
-        walk(x, kk, d + 1);
-      }
-    };
-    walk(a, null, 0); return total;
+// Egress byte estimate of a snapshotted action: string/key bytes that
+// would leave the process if executed. Shared (DAG) subtrees count
+// once (underestimate, documented); counting stops past the cap.
+export function egressBytesOf(snap, cap = Infinity) {
+  let total = 0, nodes = 0;
+  // Shared subtrees count per occurrence (JSON expands them): counting
+  // once let 900 shared 50-char notes egress 55KB counted as 85 bytes.
+  // Node budget + cap early-stop bound the walk.
+  const walk = (v) => {
+    if (total > cap || ++nodes > 12000) { if (nodes > 12000) total = Math.max(total, cap + 1); return; }
+    if (typeof v === "string") {
+      total += Buffer.byteLength(v, "utf8") + 2;
+      if (total <= cap && /[\x00-\x1f"\\]/.test(v))
+        for (const ch of v) { const c = ch.codePointAt(0);
+          if (c < 0x20) total += 5; else if (ch === '"' || ch === "\\") total += 1;
+          if (total > cap) break; }
+      return;
+    }
+    // Numbers/booleans/null egress too: 1000-number arrays are ~7KB of
+    // JSON that used to count as ~37 bytes (key names only).
+    if (typeof v === "number") { total += String(v).length + 1; return; }
+    if (typeof v === "boolean") { total += v ? 5 : 6; return; }
+    if (v === null) { total += 5; return; }
+    if (typeof v === "bigint") { total += String(v).length + 1; return; }
+    if (!v || typeof v !== "object") return;
+    if (Array.isArray(v)) { for (const x of v) walk(x); return; }
+    for (const k of Object.keys(v)) { total += Buffer.byteLength(k, "utf8"); walk(v[k]); if (total > cap) return; }
   };
+  try { walk(snap); } catch { return Infinity; }
+  return total;
+}
+
+export function createGate(opts = {}) {
+  if (!opts || typeof opts !== "object") throw new TypeError("createGate opts must be an object (config fail-closed)");
+  for (const k of Object.keys(opts))
+    if (!CREATE_GATE_OPTS.has(k)) throw new TypeError(`unknown createGate option '${k.slice(0, 64)}' (config fail-closed: typo'd caps must not vanish)`);
+  const gateOpts = { ...opts }; // capture once: flipping getters must not swap policy/log mid-flight
+  if (!gateOpts.log || typeof gateOpts.log.append !== "function")
+    throw new TypeError("createGate requires log with append() (config fail-closed: unlogged actions do not run)");
+  if (gateOpts.identity) gateOpts.identity = snapshotAction(gateOpts.identity); // snapshot first: validate the copy that will be used
+  if (gateOpts.identity != null && gateOpts.identity.agentDid != null
+      && (typeof gateOpts.identity.agentDid !== "string" || !gateOpts.identity.agentDid.trim()))
+    throw new TypeError("identity.agentDid must be a non-empty string (config fail-closed)");
+  // Snapshot policy/identity at construction: mutating the caller's
+  // policy object afterwards (allowedHosts.push(...)) must not widen a
+  // live gate. Reconfigure by creating a new gate, deliberately.
+  if (gateOpts.policy) gateOpts.policy = snapshotAction(gateOpts.policy, 0, new WeakMap(), { n: 0, limit: 200_000 });
+  if (gateOpts.shadowPolicy) gateOpts.shadowPolicy = snapshotAction(gateOpts.shadowPolicy, 0, new WeakMap(), { n: 0, limit: 200_000 });
+  const injectedNow = gateOpts.now;
+  const { maxActionsPerMinute = 60, maxSpendUsdPerHour = null, maxEgressBytesPerMinute = 262_144 } = gateOpts;
+  // Default clock is MONOTONIC (performance.now anchored to the wall
+  // clock at construction): a wall-clock jump forward must not prune
+  // the velocity/spend windows empty and reset the caps, and a jump
+  // backward must not freeze them. Only durations matter here. An
+  // injected now() is used as-is (tests drive it deterministically).
+  const baseWall = Date.now(), baseMono = performance.now();
+  const nowRaw = injectedNow ?? (() => baseWall + (performance.now() - baseMono));
+  const now = () => { const t = nowRaw(); return Number.isFinite(t) ? t : NaN; }; // Infinity clock must not prune caps away
+  // Explicit 0 is honored (hold everything / any spend); garbage config
+  // throws instead of silently disabling the cap it was meant to set.
+  // maxActionsPerMinute is a count: fractional values throw rather than
+  // rounding in a direction the operator did not choose (0.5/min is a
+  // config error, not 0 or 1). Money caps may be fractional dollars.
+  const cap = (v, name) => {
+    if (typeof v !== "number" || !Number.isFinite(v) || v < 0)
+      throw new TypeError(`${name} must be a finite non-negative number (config fail-closed)`);
+    return v;
+  };
+  const perMin = cap(maxActionsPerMinute, "maxActionsPerMinute");
+  if (!Number.isInteger(perMin)) throw new TypeError("maxActionsPerMinute must be an integer count (config fail-closed: fractional caps are not rounded)");
+  const spendCap = maxSpendUsdPerHour == null ? null : cap(maxSpendUsdPerHour, "maxSpendUsdPerHour");
+  // Byte-velocity dimension (default 256KB/min, null disables): the
+  // action-count cap alone let 60 x 60KB queries exfil 3.6MB/min in
+  // chunks. Counted on ALLOWED actions (held actions never egress),
+  // reserved synchronously before the audit await like spend.
+  const egressCap = maxEgressBytesPerMinute == null ? null : cap(maxEgressBytesPerMinute, "maxEgressBytesPerMinute");
+  if (egressCap != null && !Number.isInteger(egressCap)) throw new TypeError("maxEgressBytesPerMinute must be an integer byte count (config fail-closed)");
+  if (typeof nowRaw !== "function") throw new TypeError("now must be a function (config fail-closed)");
+  // Rolling windows with head pointers + running totals: prune/record are
+  // amortized O(1), not O(n) scans/splices per call (20000 recordSpend
+  // calls were quadratic). Pending reservations live in a Map; commit
+  // moves them into the spend queue stamped at commit time.
+  // Pending expiry: a reservation must outlive the longest approval it
+  // can back (ApprovalStore ttl caps at 24h + 5min clock skew), or an
+  // approval granted at hour 23 would double-spend against a budget
+  // that forgot the reservation (Round-4 lesson). It therefore expires
+  // only after 24h10m — never inside an approval's lifetime — but it
+  // DOES expire: an abandoned reservation must not pin the budget
+  // forever. Reserve at approval-request time for the guarantee.
+  const PENDING_TTL_MS = 24 * 3_600_000 + 600_000;
+  const stamps = []; let stampHead = 0;
+  const egressQueue = []; let egressHead = 0, egressTotal = 0;
+  const spendQueue = []; let spendHead = 0, spendTotal = 0, pendingTotal = 0;
+  const pendingSpends = new Map();
+  let velocitySuppressed = 0, lastPendingFullPrune = 0;
+  const stampCount = () => stamps.length - stampHead;
+  const prunePending = (t) => {
+    if (!Number.isFinite(t)) return;
+    for (const [id, e] of pendingSpends) {
+      if (t <= e.t + PENDING_TTL_MS) break; // insertion order ~ reserve order
+      pendingSpends.delete(id); pendingTotal -= e.amt;
+    }
+    if (t - lastPendingFullPrune > 60_000) { // rollback-inserted entries can sit out of order
+      lastPendingFullPrune = t;
+      for (const [id, e] of pendingSpends)
+        if (t > e.t + PENDING_TTL_MS) { pendingSpends.delete(id); pendingTotal -= e.amt; }
+    }
+  };
+  const prune = (t) => {
+    prunePending(t);
+    while (stampHead < stamps.length && stamps[stampHead] <= t - 60_000) stampHead++;
+    if (stampHead > 1024 && stampHead * 2 > stamps.length) { stamps.splice(0, stampHead); stampHead = 0; }
+    while (spendHead < spendQueue.length && spendQueue[spendHead].t <= t - 3_600_000) {
+      spendTotal -= spendQueue[spendHead].amt; spendHead++;
+    }
+    if (spendHead > 1024 && spendHead * 2 > spendQueue.length) { spendQueue.splice(0, spendHead); spendHead = 0; }
+    while (egressHead < egressQueue.length && egressQueue[egressHead].t <= t - 60_000) {
+      egressTotal -= egressQueue[egressHead].bytes; egressHead++;
+    }
+    if (egressHead > 1024 && egressHead * 2 > egressQueue.length) { egressQueue.splice(0, egressHead); egressHead = 0; }
+  };
+  const totalSpent = () => spendTotal + pendingTotal;
   return {
     async gate(rawAction) {
       const t = now();
-      while (stamps.length && stamps[0] <= t - 60_000) stamps.shift();
-      while (spends.length && spends[0].t <= t - 3_600_000) spends.shift();
-      if (stamps.length >= perMin) {
-        stamps.push(t);
-        return { decision: "require_approval", reasons: [`velocity cap: ${perMin} actions/minute exceeded (runaway-loop guard)`], codes: ["VELOCITY_LIMIT"] };
+      if (!Number.isFinite(t)) {
+        try { await gateOpts.log.append({ agentDid: gateOpts.identity?.agentDid, action: { type: "unknown" }, decision: "deny", reasons: ["clock returned non-finite time (fail-closed)"] }); } catch {}
+        return { decision: "deny", reasons: ["clock returned non-finite time (fail-closed)"], codes: ["CLOCK_ERROR"] };
       }
+      prune(t);
+      if (stampCount() >= perMin) {
+        // Held actions are audit-logged on cap crossing; a flood beyond
+        // that is counted, not logged per-hit (logging the flood would
+        // be the disk-fill DoS) and NOT pushed onto stamps (unbounded
+        // array + shift() quadratic under flood / clock rollback).
+        velocitySuppressed++;
+        if (velocitySuppressed === 1) {
+          try {
+            const entry = await gateOpts.log.append({ agentDid: gateOpts.identity?.agentDid,
+              action: (() => { const a = snapshotAction(rawAction); return a && typeof a === "object" && !Array.isArray(a) ? a : { type: "unknown" }; })(), decision: "require_approval",
+              reasons: [`velocity cap: ${perMin} actions/minute exceeded (runaway-loop guard)`] });
+            if (!entry || entry.seq < 0 || !Number.isSafeInteger(entry.seq) || !/^[0-9a-f]{64}$/.test(entry.hash || "")) throw new Error("audit append uncommitted");
+            return { decision: "require_approval", reasons: [`velocity cap: ${perMin} actions/minute exceeded (runaway-loop guard)`], codes: ["VELOCITY_LIMIT"], seq: entry.seq, hash: entry.hash };
+          } catch {
+            return { decision: "deny", reasons: ["audit log unavailable (fail-closed: unlogged actions do not run)"], codes: ["AUDIT_UNAVAILABLE"] };
+          }
+        }
+        return { decision: "require_approval", reasons: [`velocity cap: ${perMin} actions/minute exceeded (runaway-loop guard; ${velocitySuppressed} held since crossing, audit-logged at crossing)`], codes: ["VELOCITY_LIMIT"] };
+      }
+      velocitySuppressed = 0;
       stamps.push(t);
-      const v = await gate(rawAction, opts);
-      if (v.decision === "allow" && spendCap != null) {
-        const amt = amountOf(rawAction);
-        const spent = spends.reduce((s, x) => s + x.amt, 0);
-        if (amt > 0 && spent + amt > spendCap)
-          return { decision: "require_approval", reasons: [`spend velocity cap: $${spent.toFixed(2)} + $${amt} exceeds $${spendCap}/hour`], codes: ["SPEND_VELOCITY"], seq: v.seq, hash: v.hash };
-        if (amt > 0) spends.push({ t, amt });
+      // Snapshot once: spend accounting must read the same frozen action
+      // the gate decided on, never re-read getters on the raw object.
+      let snap;
+      try { snap = snapshotAction(rawAction); }
+      catch {
+        try { await gateOpts.log.append({ agentDid: gateOpts.identity?.agentDid, action: { type: "unknown" }, decision: "deny", reasons: ["action could not be snapshotted (fail-closed)"] }); } catch {}
+        return { decision: "deny", reasons: ["action could not be snapshotted (fail-closed)"], codes: ["SNAPSHOT_ERROR"] };
       }
-      return v;
+      // Decide + spend-check BEFORE logging, so the audit entry records
+      // the FINAL decision (a spend-velocity hold must not be logged
+      // as the allow it overrode).
+      let verdict, shadow = null;
+      try {
+        if (gateOpts.shadowPolicy) {
+          const r = evaluateShadow(snap, gateOpts.policy ?? DEFAULT_POLICY, gateOpts.shadowPolicy);
+          verdict = { decision: r.decision, reasons: r.reasons, codes: r.codes };
+          shadow = { decision: r.shadow.decision, wouldChange: r.wouldChange, wouldLoosen: r.wouldLoosen };
+        } else verdict = evaluate(snap, gateOpts.policy ?? DEFAULT_POLICY);
+      } catch { verdict = { decision: "require_approval", reasons: ["evaluation error (fail-closed)"], codes: ["EVAL_ERROR"] }; }
+      let spendAmt = 0;
+      if (verdict.decision === "allow" && spendCap != null) {
+        spendAmt = spendAmountOf(snap);
+        const spent = totalSpent();
+        if (spendAmt > 0 && (spent + spendAmt > spendCap || spent >= spendCap))
+          verdict = { decision: "require_approval", reasons: [`spend velocity cap: $${spent} + $${spendAmt} exceeds $${spendCap}/hour`], codes: ["SPEND_VELOCITY"] };
+      }
+      let egressEntry = null;
+      if (verdict.decision === "allow" && egressCap != null) {
+        const bytes = egressBytesOf(snap, egressCap);
+        if (bytes > 0 && egressTotal + bytes > egressCap)
+          verdict = { decision: "require_approval", reasons: [`egress velocity cap: ${egressTotal} + ${bytes} bytes exceeds ${egressCap} bytes/minute (chunked-exfil guard)`], codes: ["EGRESS_VELOCITY"] };
+        else if (bytes > 0) { egressEntry = { t, bytes }; egressQueue.push(egressEntry); egressTotal += bytes; }
+      }
+      // Reserve the spend synchronously BEFORE awaiting the audit append:
+      // concurrent gate() calls must see each other's spend, or all of
+      // them pass the cap check during the await window.
+      let spendEntry = null;
+      if (verdict.decision === "allow" && spendCap != null && spendAmt > 0) { spendEntry = { t, amt: spendAmt }; spendQueue.push(spendEntry); spendTotal += spendAmt; }
+      let entry;
+      try {
+        entry = await gateOpts.log.append({ agentDid: gateOpts.identity?.agentDid, action: snap, decision: verdict.decision, reasons: verdict.reasons });
+        if (!entry || entry.seq < 0 || !Number.isSafeInteger(entry.seq) || !/^[0-9a-f]{64}$/.test(entry.hash || "")) throw new Error("audit append uncommitted");
+      } catch {
+        if (spendEntry) { spendTotal -= spendEntry.amt; spendEntry.amt = 0; } // cancelled in place; prune reaps it at the head
+        if (egressEntry) { egressTotal -= egressEntry.bytes; egressEntry.bytes = 0; }
+        return { decision: "deny", reasons: ["audit log unavailable (fail-closed: unlogged actions do not run)"], codes: ["AUDIT_UNAVAILABLE"] };
+      }
+      return redact({ ...verdict, ...(shadow ? { shadow } : {}), seq: entry.seq, hash: entry.hash, snapshotDigest: snapshotDigestOf(snap) });
+    },
+    // Pending-approval budget reservation: without it, N held actions can
+    // each look affordable, then all be approved at once and blow the cap.
+    // reserveSpend() at approval-request time (counts toward the cap
+    // immediately), commitSpend(id) after execution, releaseSpend(id) on
+    // rejection/expiry. Reservations expire after 24h10m (past the
+    // maximum approval TTL + skew, so a live approval's budget can
+    // never be forgotten first; abandoned reservations do not pin the
+    // budget forever).
+    reserveSpend(action) {
+      const t = now(); if (!Number.isFinite(t)) return { ok: false, id: null, amt: 0, why: "clock non-finite (fail-closed)" }; prune(t);
+      const amt = spendAmountOf(action);
+      if (!(amt > 0) || !Number.isFinite(amt))
+        return { ok: amt === 0, id: null, amt, why: amt === 0 ? "no spend" : "spend amount unknown/non-USD (fail-closed)" };
+      const spent = totalSpent();
+      if (spendCap != null && (spent + amt > spendCap || (amt > 0 && spent >= spendCap) || (amt > 0 && spent + amt <= spent)))
+        return { ok: false, id: null, amt, why: `spend cap: $${spent} (incl. pending) + $${amt} exceeds $${spendCap}/hour` };
+      if (pendingSpends.size >= 10000)
+        return { ok: false, id: null, amt, why: "too many pending spend reservations (fail-closed)" };
+      const id = "rsv-" + randomBytes(16).toString("hex");
+      pendingSpends.set(id, { t, amt });
+      pendingTotal += amt;
+      return { ok: true, id, amt };
+    },
+    commitSpend(id) {
+      const t = now(); if (!Number.isFinite(t)) return { ok: false, why: "clock non-finite (fail-closed)" };
+      prunePending(t);
+      const e = pendingSpends.get(id);
+      if (!e) return { ok: false, why: "unknown or expired spend reservation" };
+      pendingSpends.delete(id); pendingTotal -= e.amt;
+      // The spend executes NOW: stamp at commit so a reservation made
+      // >1h ago (or at minute 59) cannot fall out of the rolling window
+      // the moment it is committed.
+      spendQueue.push({ t, amt: e.amt }); spendTotal += e.amt;
+      return { ok: true, amt: e.amt };
+    },
+    releaseSpend(id) {
+      const t = now(); if (!Number.isFinite(t)) return { ok: false, why: "clock non-finite (fail-closed)" };
+      prunePending(t);
+      const e = pendingSpends.get(id);
+      if (!e) return { ok: false, why: "unknown or expired spend reservation" };
+      pendingSpends.delete(id); pendingTotal -= e.amt;
+      return { ok: true };
+    },
+    // Approved spend executes outside gate(), so it would dodge the
+    // hourly cap: call this after an approval commit that spent money
+    // (prefer reserveSpend/commitSpend so pending approvals count too).
+    // Returns ok:false + overCap when the recorded spend busts the cap —
+    // the money already moved, so it is recorded truthfully, never hidden.
+    recordSpend(action) {
+      // Read the clock ONCE and validate it: a second read returning NaN
+      // used to stamp the spend entry NaN, poisoning every later prune
+      // comparison and the running total's window accounting.
+      const t = now();
+      if (!Number.isFinite(t)) return { ok: false, overCap: true, actionsLastMinute: stampCount(), spendLastHourUsd: 0, velocitySuppressed };
+      const amt = spendAmountOf(action);
+      if (amt > 0 && Number.isFinite(amt)) { spendQueue.push({ t, amt }); spendTotal += amt; }
+      prune(t);
+      const total = totalSpent();
+      const overCap = spendCap != null && total > spendCap;
+      return { ok: !overCap && Number.isFinite(amt), overCap, actionsLastMinute: stampCount(), spendLastHourUsd: total, velocitySuppressed };
     },
     stats() {
-      const t = now();
-      return { actionsLastMinute: stamps.filter((s) => s > t - 60_000).length,
-        spendLastHourUsd: spends.filter((x) => x.t > t - 3_600_000).reduce((s, x) => s + x.amt, 0) };
+      const t = now(); prune(t);
+      return { actionsLastMinute: stampCount(),
+        // Committed spend in the rolling hour + live pending
+        // reservations (pending can be up to 24h10m old — it is NOT
+        // last-hour spend; pendingSpendLastHourUsd is the legacy name
+        // for pendingSpendUsd, kept for compatibility).
+        spendLastHourUsd: totalSpent(),
+        committedSpendLastHourUsd: spendTotal,
+        pendingSpendUsd: pendingTotal,
+        pendingSpendLastHourUsd: pendingTotal,
+        egressBytesLastMinute: egressTotal,
+        velocitySuppressed };
     },
   };
 }
@@ -110,56 +366,247 @@ const USAGE = `Gatekeeper — permission gate for AI agents
 Usage:
   node src/gatekeeper.js --demo                 run the 9-action demo
   node src/gatekeeper.js '<json action>'        evaluate one action
-  node src/gatekeeper.js --stdin [--json]       read JSONL actions from stdin (one per line)
+  node src/gatekeeper.js -- '<json action>'     '--' ends flag parsing
+  node src/gatekeeper.js --stdin [--json]       read JSONL actions from stdin (one per line; batch velocity+egress-byte caps apply within the batch)
+  node src/gatekeeper.js --policy <file.json> '<json action>'  evaluate under a deployer policy file (full policy object)
   node src/gatekeeper.js --verify [audit.jsonl] verify the audit chain
   node src/gatekeeper.js --analytics [file]     traction-proof export
+  node src/gatekeeper.js --recover [file]       truncate a crash-interrupted final audit line (backs up first)
   --json                                        machine-readable verdicts (one JSON per line)
-Exit codes: 0 = all allow, 3 = some require approval, 4 = some deny, 2 = usage/input error
-Env: GATEKEEPER_AUDIT (log path), GATEKEEPER_AUDIT_HMAC_KEY, T3N_API_KEY`;
+Exit codes: 0 = all allow, 3 = some require approval, 4 = some deny / verify or recover failed, 2 = usage/input/output error
+Env: GATEKEEPER_AUDIT (log path), GATEKEEPER_AUDIT_HMAC_KEY, GATEKEEPER_POLICY (policy file path), GATEKEEPER_MAX_ACTIONS_PER_MINUTE, GATEKEEPER_MAX_EGRESS_BYTES_PER_MINUTE, T3N_API_KEY, AGENT_DID
+Policy file: trusted deployer configuration (full policy, may loosen or tighten vs defaults) — never let the agent write it. Batch caps count within one CLI process only; they do not accumulate across processes (use createGate() in a long-lived process for that).`;
+let _stdoutFailed = false;
+process.stdout.on("error", () => { _stdoutFailed = true; }); // EPIPE/full disk must not exit 0
+const out = (line) => { try { process.stdout.write(line + "\n"); } catch { _stdoutFailed = true; } };
 async function main() {
   const argv = process.argv.slice(2);
-  const jsonOut = argv.includes("--json");
-  const positional = argv.filter((a) => a !== "--json");
-  const [arg, file] = positional;
-  if (!arg || arg === "--help" || arg === "-h") { console.log(USAGE); if (!arg) process.exitCode = 2; return; }
-  if (arg.startsWith("--") && !["--demo", "--verify", "--analytics", "--stdin"].includes(arg)) {
-    console.error(`[gatekeeper] unknown flag ${arg}\n${USAGE}`); process.exitCode = 2; return;
-  }
-  const log = new AuditLog(file || AUDIT_PATH);
-  if (arg === "--verify") { console.log(JSON.stringify(log.verify(), null, 2)); return; }
-  if (arg === "--analytics") { console.log(JSON.stringify(log.analytics(), null, 2)); return; }
-
-  const identity = await bindIdentity();
-  console.error(`[gatekeeper] identity mode: ${identity.mode}${identity.agentDid ? " " + identity.agentDid : ""}`);
-
-  let actions;
-  if (arg === "--demo") actions = DEMO_ACTIONS;
-  else if (arg === "--stdin") {
-    const text = await new Promise((res) => { let d = ""; process.stdin.setEncoding("utf8");
-      process.stdin.on("data", (c) => { d += c; if (d.length > 5_000_000) process.stdin.destroy(); });
-      process.stdin.on("end", () => res(d)); process.stdin.on("close", () => res(d)); });
-    actions = [];
-    for (const line of text.split("\n").filter((l) => l.trim())) {
-      try { actions.push(parseActionJson(line)); }
-      catch { console.error("[gatekeeper] invalid JSON line (input not echoed)"); process.exitCode = 2; return; }
+  const clean = (x) => String(x).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ").slice(0, 128);
+  // Flag parsing: '--' ends flags, duplicate flags are a usage error
+  // (a repeated --json/--demo is a script bug, not a request to guess),
+  // --help takes no extra arguments.
+  let jsonOut = false, afterDashDash = false, duplicate = null, policyPath = null, policyMissingValue = false;
+  const positional = [], seenFlags = new Set();
+  for (let ai = 0; ai < argv.length; ai++) {
+    const a = argv[ai];
+    if (afterDashDash) { positional.push({ v: a, literal: true }); continue; }
+    if (a === "--") { afterDashDash = true; continue; }
+    if (a === "--policy") {
+      if (policyPath !== null) duplicate = a;
+      if (ai + 1 >= argv.length) policyMissingValue = true;
+      else policyPath = argv[++ai];
+      continue;
     }
-    if (!actions.length) { console.error("[gatekeeper] no actions on stdin"); process.exitCode = 2; return; }
+    if (["--json", "--demo", "--verify", "--analytics", "--stdin", "--recover", "--help", "-h"].includes(a)) {
+      if (seenFlags.has(a)) duplicate = a;
+      seenFlags.add(a);
+      if (a === "--json") jsonOut = true; else positional.push({ v: a, literal: false });
+    } else positional.push({ v: a, literal: false });
   }
-  else {
-    try { actions = [parseActionJson(arg)]; }
-    catch { console.error("[gatekeeper] invalid JSON action (input not echoed)\n" + USAGE); process.exitCode = 2; return; }
+  if (duplicate) { console.error(`[gatekeeper] duplicate flag ${clean(duplicate)}\n${USAGE}`); return 2; }
+  if (policyMissingValue) { console.error("[gatekeeper] --policy requires a file path argument\n" + USAGE); return 2; }
+  const [first, second, ...rest] = positional;
+  const arg = first?.v, file = second?.v, extra = rest.map((x) => x.v);
+  if (!first?.literal && (arg === "--help" || arg === "-h")) {
+    if (file !== undefined || extra.length || jsonOut || policyPath !== null) { console.error("[gatekeeper] --help takes no extra arguments\n" + USAGE); return 2; }
+    out(USAGE); return 0;
   }
-  let worst = 0;
+  if (!arg) { console.error(USAGE); return 2; }
+  const mode = !first.literal && ["--demo", "--verify", "--analytics", "--stdin", "--recover"].includes(arg) ? arg : null;
+  if (!mode && !first.literal && arg.startsWith("--")) {
+    console.error(`[gatekeeper] unknown flag ${clean(arg)}\n${USAGE}`); return 2;
+  }
+  const fileMode = mode === "--verify" || mode === "--analytics" || mode === "--recover";
+  if (fileMode && jsonOut) { console.error("[gatekeeper] --json does not apply to --verify/--analytics/--recover (output is already JSON)"); return 2; }
+  if (mode === "--demo" && policyPath !== null) { console.error("[gatekeeper] --policy does not apply to --demo (demo policy is fixed)"); return 2; }
+  if (extra.length || (!fileMode && file !== undefined) || (file && second && !second.literal && file.startsWith("--"))) {
+    console.error("[gatekeeper] unexpected extra arguments (refusing to guess; audit path is GATEKEEPER_AUDIT or the verify/analytics/recover file argument)\n" + USAGE);
+    return 2;
+  }
+  // GATEKEEPER_AUDIT="" must not silently mean ./audit.jsonl in cwd.
+  if (!(fileMode && file) && process.env.GATEKEEPER_AUDIT !== undefined && !process.env.GATEKEEPER_AUDIT.trim()) {
+    console.error("[gatekeeper] GATEKEEPER_AUDIT is set but empty (refusing to fall back to ./audit.jsonl; unset it or give a path)");
+    return 2;
+  }
+  const auditPath = fileMode && file ? file : AUDIT_PATH;
+  if (fileMode && (!existsSync(auditPath) || (await import("node:fs")).statSync(auditPath).size === 0)) {
+    console.error("[gatekeeper] audit file missing or empty (refusing to report an empty log as valid)");
+    return 2;
+  }
+  // Parse/validate input BEFORE loading the log or authenticating:
+  // malformed input must fail fast without network/auth side effects.
+  let actions = null;
+  if (mode === "--demo") actions = DEMO_ACTIONS;
+  else if (mode === "--stdin") {
+    const { text, oversized } = await new Promise((res) => { const chunks = []; let bytes = 0, over = false;
+      process.stdin.on("data", (c) => { if (over) return; bytes += c.length; // 5MB means bytes, not UTF-16 code units
+        if (bytes > 5_000_000) { over = true; chunks.length = 0; process.stdin.destroy(); } else chunks.push(c); });
+      const done = () => res({ text: Buffer.concat(chunks).toString("utf8"), oversized: over });
+      process.stdin.on("end", done); process.stdin.on("close", done); });
+    // Oversized input is rejected as a whole: never gate (or audit) the
+    // complete-looking prefix that arrived before the limit tripped.
+    if (oversized) { console.error("[gatekeeper] stdin input exceeds 5MB limit (rejected whole, nothing gated)"); return 2; }
+    actions = [];
+    for (const line of text.replace(/^\uFEFF/, "").split("\n").filter((l) => l.trim())) {
+      try { actions.push(parseActionJson(line.replace(/^\uFEFF/, ""))); }
+      catch { console.error("[gatekeeper] invalid JSON line (input not echoed)"); return 2; }
+    }
+    if (!actions.length) { console.error("[gatekeeper] no actions on stdin"); return 2; }
+  } else if (!fileMode) {
+    try { actions = [parseActionJson(arg.replace(/^\uFEFF/, ""))]; }
+    catch { console.error("[gatekeeper] invalid JSON action (input not echoed)\n" + USAGE); return 2; }
+  }
+  // Deployer policy file (--policy / GATEKEEPER_POLICY): a FULL policy
+  // object replacing the defaults. This is trusted local configuration
+  // (it may loosen, e.g. allowedHosts) — the agent must never be able
+  // to write this file, or it writes its own permission slip. Malformed
+  // policy is a usage error (exit 2), never a silent default.
+  let cliPolicy = null;
+  const policySource = policyPath ?? (process.env.GATEKEEPER_POLICY !== undefined ? process.env.GATEKEEPER_POLICY : null);
+  if (policySource !== null) {
+    if (fileMode) { console.error("[gatekeeper] --policy/GATEKEEPER_POLICY does not apply to --verify/--analytics/--recover"); return 2; }
+    if (!String(policySource).trim()) { console.error("[gatekeeper] GATEKEEPER_POLICY is set but empty (unset it or give a path)"); return 2; }
+    try {
+      const fs = await import("node:fs");
+      const lst = fs.lstatSync(policySource);
+      if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 1_048_576)
+        throw new Error("policy path is not a regular file <=1MB");
+      cliPolicy = parseActionJson(fs.readFileSync(policySource, "utf8").replace(/^\uFEFF/, ""));
+    } catch { console.error("[gatekeeper] policy file unreadable, not a regular file <=1MB, or invalid JSON (refusing to fall back to defaults)"); return 2; }
+    const bad = (why) => { console.error("[gatekeeper] malformed policy file: " + why + " (exit 2, refusing to guess)"); };
+    if (!cliPolicy || typeof cliPolicy !== "object" || Array.isArray(cliPolicy)) { bad("top level must be an object"); return 2; }
+    for (const k of Object.keys(cliPolicy))
+      if (!POLICY_KEYS.has(k)) { bad(`unknown policy key '${clean(k)}'`); return 2; }
+    if (!Array.isArray(cliPolicy.allowActions) || cliPolicy.allowActions.some((x) => typeof x !== "string")) { bad("allowActions must be an array of strings"); return 2; }
+    for (const k of ["denyActions","approvalActions","approvalDataClasses","allowedFields"])
+      if (cliPolicy[k] !== undefined && (!Array.isArray(cliPolicy[k]) || cliPolicy[k].some((x) => typeof x !== "string"))) { bad(`${k} must be an array of strings`); return 2; }
+    if (cliPolicy.maxAutoAmountUsd !== undefined && (!Number.isFinite(cliPolicy.maxAutoAmountUsd) || cliPolicy.maxAutoAmountUsd < 0)) { bad("maxAutoAmountUsd must be a finite non-negative number"); return 2; }
+    if (cliPolicy.maxPayloadBytes !== undefined && (!Number.isInteger(cliPolicy.maxPayloadBytes) || cliPolicy.maxPayloadBytes <= 0)) { bad("maxPayloadBytes must be a positive integer"); return 2; }
+    if (cliPolicy.allowedHosts !== undefined && cliPolicy.allowedHosts !== null
+        && (!Array.isArray(cliPolicy.allowedHosts) || cliPolicy.allowedHosts.length > 10000
+            || cliPolicy.allowedHosts.some((h) => typeof h !== "string" || isMalformedAllowlistEntry(h) || isPrivateHost(h)))) { bad("allowedHosts must be null or <=10000 bare public host strings (no public suffixes/private hosts)"); return 2; }
+    if (cliPolicy.redirectContract !== undefined && cliPolicy.redirectContract !== null && cliPolicy.redirectContract !== "regate-each-hop-v1") { bad("redirectContract must be \"regate-each-hop-v1\" or null"); return 2; }
+  }
+  let log;
+  try { log = new AuditLog(auditPath); }
+  catch (e) { console.error("[gatekeeper] audit log cannot be loaded: " + clean(e.message)); return 2; }
+  if (mode === "--verify") { const v = log.verify(); out(JSON.stringify(v, null, 2)); return v.ok ? 0 : 4; }
+  if (mode === "--analytics") { const a = log.analytics(); out(JSON.stringify(a, null, 2)); return a.chainValid ? 0 : 4; }
+  if (mode === "--recover") {
+    // Operator crash recovery: back the file up first, then truncate
+    // ONLY a partial final line whose complete prefix verifies.
+    const fs = await import("node:fs");
+    const { randomBytes } = await import("node:crypto");
+    const backup = auditPath + ".bak-" + Date.now() + "-" + randomBytes(8).toString("hex");
+    try { // O_EXCL + 0600 + fsync: a predictable name + copyFileSync
+      // followed a pre-planted symlink and overwrote its target.
+      const data = fs.readFileSync(auditPath);
+      const fd = fs.openSync(backup, "wx", 0o600);
+      try { fs.writeSync(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+    }
+    catch (e) { console.error("[gatekeeper] recover: backup failed, refusing to touch the log: " + clean(e.message)); return 2; }
+    const r = log.recoverIncompleteTail();
+    out(JSON.stringify({ ...r, backup }, null, 2));
+    if (!r.ok) console.error("[gatekeeper] recover refused (log unchanged; backup at " + clean(backup) + "): " + clean(r.why));
+    return r.ok ? 0 : 4;
+  }
+
+  // CLI evaluation must be side-effect free apart from the audit log:
+  // authenticateOnly proves the key and reads the DID. bindIdentity()
+  // would CREATE org/agent (spending credits, non-idempotent) on every
+  // CLI run that lacked ORG_DID/AGENT_DID env — never from a read path.
+  // Identity is reported explicitly in every JSON verdict: a configured
+  // but failed authentication is offline+unauthenticated, never a
+  // silent exit-0 impersonation; AGENT_DID is shape/length checked and
+  // labelled self-reported when it overrides the authenticated DID.
+  // The exit code stays the verdict code (pipelines depend on it).
+  const batchCap = (name, dflt) => {
+    const raw = process.env[name];
+    if (raw === undefined) return dflt;
+    if (!/^\d+$/.test(raw)) return null; // ""/0x10/1e2/+1 are config errors, not numbers (Number("")===0 silently capped everything)
+    const n = Number(raw);
+    return Number.isSafeInteger(n) ? n : null;
+  };
+  const batchMaxActions = batchCap("GATEKEEPER_MAX_ACTIONS_PER_MINUTE", 60);
+  const batchMaxEgress = batchCap("GATEKEEPER_MAX_EGRESS_BYTES_PER_MINUTE", 262_144);
+  if (batchMaxActions === null || batchMaxEgress === null) { // validate whenever set, any mode: a garbage cap the operator believes in must not be silently ignored
+    console.error("[gatekeeper] GATEKEEPER_MAX_ACTIONS_PER_MINUTE/GATEKEEPER_MAX_EGRESS_BYTES_PER_MINUTE must be non-negative integers");
+    return 2;
+  }
+  const agentDidEnv = process.env.AGENT_DID || "";
+  const agentDidValid = agentDidEnv.length <= 256
+    && /^did:[a-z0-9]+:[A-Za-z0-9._:%-]{1,220}$/.test(agentDidEnv);
+  if (agentDidEnv && !agentDidValid)
+    console.error("[gatekeeper] AGENT_DID env is not a plausible DID (shape/length); ignoring it");
+  let identity;
+  try {
+    const a = await authenticateOnly();
+    if (a.mode === "offline" || !a.tenantDid) {
+      identity = { mode: "offline", agentDid: agentDidValid ? agentDidEnv : null,
+        authenticated: false, source: agentDidValid ? "self-reported" : "none" };
+    } else if (agentDidValid && agentDidEnv !== a.tenantDid) {
+      identity = { mode: a.mode, agentDid: agentDidEnv, authenticated: true, source: "self-reported" };
+      console.error("[gatekeeper] AGENT_DID overrides the authenticated tenant DID (self-reported, not proof of that agent)");
+    } else {
+      identity = { mode: a.mode, agentDid: a.tenantDid, authenticated: true, source: "authenticated" };
+    }
+  } catch {
+    identity = { mode: "offline", agentDid: agentDidValid ? agentDidEnv : null,
+      authenticated: false, source: agentDidValid ? "self-reported" : "none" };
+    console.error("[gatekeeper] identity authentication FAILED (T3N_API_KEY configured but not proven); continuing offline/unauthenticated — decisions unchanged, DID attribution is NOT authenticated");
+  }
+  console.error(`[gatekeeper] identity mode: ${clean(identity.mode)} authenticated=${identity.authenticated} source=${identity.source}${identity.agentDid ? " " + clean(redact(identity.agentDid)) : ""}`);
+
+  // Batch velocity (stdin): action-count + egress-byte caps WITHIN this
+  // process/batch. Cross-process accumulation is createGate()'s job in
+  // a long-lived process — a fresh CLI per action resets these counters
+  // (documented, not hidden). Env overrides are deployer config.
+  let worst = 0, batchCount = 0, batchBytes = 0, batchSuppressed = 0, batchUnprinted = 0;
   for (const action of actions) {
-    const v = await gate(action, { log, identity, policy: arg === "--demo" ? DEMO_POLICY : DEFAULT_POLICY });
+    let v;
+    if (mode === "--stdin") {
+      batchCount++;
+      // Past the caps, count only: snapshot+egress+print per suppressed
+      // line amplified 4MB of stdin into 259MB of stdout.
+      if (batchCount > batchMaxActions + 1000 || batchSuppressed > 1000) {
+        batchSuppressed++; batchUnprinted++; worst = Math.max(worst, 3); continue;
+      }
+      batchBytes += egressBytesOf(snapshotAction(action), batchMaxEgress);
+      if (batchCount > batchMaxActions || batchBytes > batchMaxEgress) {
+        batchSuppressed++;
+        const reason = batchCount > batchMaxActions
+          ? `batch velocity cap: ${batchMaxActions} actions/minute exceeded within this CLI batch (cross-process counters do not accumulate; use createGate for that)`
+          : `batch egress cap: ${batchBytes} bytes exceeds ${batchMaxEgress} bytes/minute within this CLI batch (chunked-exfil guard)`;
+        const code = batchCount > batchMaxActions ? "VELOCITY_LIMIT" : "EGRESS_VELOCITY";
+        if (batchSuppressed === 1) { // audit-log the crossing; a flood is counted, not logged per-hit
+          try {
+            const entry = await log.append({ agentDid: identity?.agentDid, action: snapshotAction(action), decision: "require_approval", reasons: [reason] });
+            v = { decision: "require_approval", reasons: [reason], codes: [code], seq: entry.seq };
+          } catch { v = { decision: "deny", reasons: ["audit log unavailable (fail-closed)"], codes: ["AUDIT_UNAVAILABLE"] }; }
+        } else v = { decision: "require_approval", reasons: [`${reason} (${batchSuppressed} held since crossing)`], codes: [code] };
+      }
+    }
+    if (!v) v = await gate(action, { log, identity, policy: cliPolicy ?? (mode === "--demo" ? DEMO_POLICY : DEFAULT_POLICY) });
     if (v.decision === "deny") worst = Math.max(worst, 4);
     else if (v.decision === "require_approval") worst = Math.max(worst, 3);
-    const type = redact(String(action?.type ?? "unknown")).slice(0, 64);
-    if (jsonOut) console.log(JSON.stringify({ type, decision: v.decision, codes: v.codes, reasons: v.reasons, seq: v.seq ?? null }));
-    else console.log(`${v.decision.toUpperCase().padEnd(17)} ${type} — ${v.reasons.join("; ")} (seq ${v.seq ?? "-"})`);
+    const type = clean(redact(String(action?.type ?? "unknown"))).slice(0, 64);
+    if (jsonOut) out(JSON.stringify({ type, decision: v.decision, codes: v.codes, reasons: v.reasons, seq: v.seq ?? null,
+      identity: identity.mode, authenticated: identity.authenticated, identitySource: identity.source, agentDid: identity.agentDid }));
+    else out(`${v.decision.toUpperCase().padEnd(17)} ${type} — ${v.reasons.join("; ")} (seq ${v.seq ?? "-"})`);
   }
-  if (!jsonOut) console.log(JSON.stringify(log.analytics(), null, 2));
-  if (worst) process.exitCode = worst;
+  if (batchUnprinted) out(JSON.stringify({ suppressed: batchUnprinted, codes: ["VELOCITY_LIMIT"], note: "batch cap exceeded; further actions counted, not individually gated/printed" }));
+  if (!jsonOut) out(JSON.stringify(log.analytics(), null, 2));
+  return worst;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) main();
+// Entry check must survive spaces/unicode in the install path (a raw
+// `file://${argv[1]}` compare never matches %20-encoded URLs, so main()
+// silently never ran and the CLI exited 0 — fail-open) and symlinked bins.
+let _isMain = false;
+try { _isMain = !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch {}
+if (_isMain) main()
+  .then(async (code) => {
+    await new Promise((res) => { try { process.stdout.write("", () => res()); } catch { _stdoutFailed = true; res(); } });
+    process.exitCode = _stdoutFailed ? 2 : (code ?? 0); // verdict never reached the pipeline: not a success
+  })
+  .catch((e) => { console.error("[gatekeeper] fatal: " + String(e?.message ?? e).slice(0, 200)); process.exitCode = 2; });

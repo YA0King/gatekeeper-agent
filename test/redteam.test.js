@@ -104,8 +104,8 @@ test("redteam: approval flood cap, sane TTLs, approver required", () => {
   assert.throws(() => store.request(action), /too many pending/);
   assert.equal(store.approve(ids[0], "").ok, false);
   assert.equal(store.approve(ids[0], "human").ok, true);
-  assert.equal(new ApprovalStore(NaN).ttlMs, 300_000);
-  assert.equal(new ApprovalStore(-5).ttlMs, 300_000);
+  assert.throws(() => new ApprovalStore(NaN), TypeError); // garbage TTL fails closed, never silently defaults
+  assert.throws(() => new ApprovalStore(-5), TypeError);
   assert.ok(new ApprovalStore(10 ** 12).ttlMs <= 86_400_000);
 });
 

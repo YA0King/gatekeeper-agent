@@ -92,5 +92,5 @@ test("quickstart example runs clean", () => {
   const out = execFileSync(process.execPath, ["examples/quickstart.mjs"],
     { cwd: new URL("..", import.meta.url).pathname, encoding: "utf8" });
   assert.match(out, /audit chain valid: true/);
-  assert.match(out, /token spent: true/);
+  assert.match(out, /held for human approval/);
 });

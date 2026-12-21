@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gatekeeper — permission gate demo</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:820px;margin:2rem auto;padding:0 1rem;line-height:1.55}
+  code,pre{font-family:ui-monospace,monospace}
+  pre{background:#111;color:#eee;padding:1rem;border-radius:8px;overflow:auto}
+  .allow{color:#1a7f37;font-weight:700}.hold{color:#b45309;font-weight:700}.deny{color:#b91c1c;font-weight:700}
+  li{margin:.4rem 0} button{padding:.5rem 1rem;font-size:1rem;cursor:pointer}
+  .note{border-left:4px solid #b45309;padding:.5rem 1rem;background:#fffbeb}
+</style>
+</head>
+<body>
+<h1>Gatekeeper — a permission gate for AI agents</h1>
+<p><strong>30 seconds:</strong> your agent proposes an action, deterministic
+code returns <span class="allow">allow</span> /
+<span class="hold">require_approval</span> / <span class="deny">deny</span>
+with reasons. No LLM in the decision path, so a prompt injection cannot
+talk the gate open. Every decision lands in a tamper-evident audit log.</p>
+<pre>git clone https://github.com/YA0King/gatekeeper-agent && cd gatekeeper-agent
+npm install
+npm run quickstart   # gate 3 actions (GK_DEMO_APPROVE=1 simulates approval), verify the chain</pre>
+
+<h2>The 9 demo actions</h2>
+<p>Same actions as <code>npm run demo</code>. Click to reveal each verdict:</p>
+<button id="run">Run demo</button>
+<ul id="out"></ul>
+
+<p class="note">This page is an illustrative, zero-dependency front-end —
+verdicts below are the real output of <code>npm run demo</code>, replayed.
+The actual gate is the Node library/CLI in this repository; nothing here
+executes agent actions.</p>
+
+<h2>Embed it</h2>
+<pre>import { createGate, AuditLog, DEFAULT_POLICY } from "./index.js";
+const { gate } = createGate({
+  log: new AuditLog("audit.jsonl"),
+  policy: { ...DEFAULT_POLICY, allowedHosts: ["example.com"] },
+});
+const v = await gate({ type: "send_email", to: "team@example.com", personalData: true });
+// v.decision: "allow" | "require_approval" | "deny", with codes + reasons</pre>
+<p>中文说明见 <a href="../README.zh-CN.md">README.zh-CN.md</a> ·
+English: <a href="../README.md">README.md</a></p>
+
+<script>
+const rows = [
+  ["allow","read_page","read-only allowlisted action, no sensitive data, no spend"],
+  ["allow","search_web","read-only allowlisted action, no sensitive data, no spend"],
+  ["hold","send_email","requires human approval; contains personal data; payload contains secret/PII-shaped data (flags not trusted)"],
+  ["hold","purchase","requires human approval; irreversible; spend $9.99 exceeds auto-approve limit $0"],
+  ["hold","submit_form","requires human approval; touches identity data; contains personal data"],
+  ["deny","export_private_key","on the deny list — never runs"],
+  ["hold","read_file","payload contains secret/PII-shaped data (planted API key, stripped before logging)"],
+  ["hold","read_file ~/.ssh/id_rsa","touches sensitive path"],
+  ["hold","read_page 169.254.169.254","cloud metadata IP: private/local host (SSRF guard), not in allowlist"],
+];
+const label = {allow:"ALLOW", hold:"REQUIRE_APPROVAL", deny:"DENY"};
+document.getElementById("run").onclick = () => {
+  const ul = document.getElementById("out"); ul.replaceChildren();
+  rows.forEach(([k, action, why], i) => setTimeout(() => {
+    const li = document.createElement("li");
+    const badge = document.createElement("span"); badge.className = k; badge.textContent = label[k];
+    const code = document.createElement("code"); code.textContent = action;
+    li.append(badge, " ", code, " — " + why); // textContent only: no HTML-injection sink to copy into a real UI
+    ul.appendChild(li);
+  }, i * 350));
+};
+</script>
+</body>
+</html>

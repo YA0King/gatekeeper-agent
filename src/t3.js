@@ -56,8 +56,12 @@ async function connectEmailOtp(email, getOtpCode, env) {
  * never log it. Credits: claim credits are linked to the claimed key, so
  * check balance before assuming org/agent creation can be paid from here.
  */
-export async function authenticateViaEmailOtp({ email = process.env.T3N_EMAIL, getOtpCode, env = process.env.T3N_ENV || "testnet" } = {}) {
-  if (!email || typeof getOtpCode !== "function") throw new Error("email and getOtpCode callback required");
+export async function authenticateViaEmailOtp(opts = {}) {
+  if (!opts || typeof opts !== "object") throw new TypeError("options object required");
+  for (const k of Object.keys(opts)) if (!["email","getOtpCode","env"].includes(k)) throw new TypeError(`unknown option '${k.slice(0,64)}' (config fail-closed)`);
+  const { email = process.env.T3N_EMAIL, getOtpCode, env = process.env.T3N_ENV || "testnet" } = opts;
+  if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) || typeof getOtpCode !== "function")
+    throw new Error("valid email and getOtpCode callback required");
   const { client, tenantDid } = await connectEmailOtp(email.trim().toLowerCase(), getOtpCode, env);
   let balance = null;
   try { balance = await client.getBalance?.(); } catch { balance = null; }
@@ -65,7 +69,10 @@ export async function authenticateViaEmailOtp({ email = process.env.T3N_EMAIL, g
 }
 
 /** Authenticate only: prove the key, read back the canonical DID. No writes, no credits spent on org/agent creation. */
-export async function authenticateOnly({ apiKey = process.env.T3N_API_KEY, env = process.env.T3N_ENV || "testnet" } = {}) {
+export async function authenticateOnly(opts = {}) {
+  if (!opts || typeof opts !== "object") throw new TypeError("options object required (pass {apiKey}, not a bare key string)");
+  for (const k of Object.keys(opts)) if (!["apiKey","env"].includes(k)) throw new TypeError(`unknown option '${k.slice(0,64)}' (config fail-closed)`);
+  const { apiKey = process.env.T3N_API_KEY, env = process.env.T3N_ENV || "testnet" } = opts;
   if (!apiKey) return { mode: "offline", tenantDid: null, note: "T3N_API_KEY not set; offline mode" };
   const { tenantDid } = await connect(assertKeyFormat(apiKey), env);
   return { mode: "t3n", env, tenantDid };
