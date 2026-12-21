@@ -8,6 +8,7 @@
 // decision (getter flip-flop cannot change the action mid-check), and
 import { domainToASCII, domainToUnicode } from "node:url";
 import { createHash } from "node:crypto";
+import { BIP39_EN } from "./bip39-en.js";
 // nested targets / amounts / sensitive paths are scanned, not just
 // top-level fields — {host:"example.com", redirect:"http://169.254…"} or
 // {type:"read_file", path:"~/.ssh/id_rsa"} must not sail through.
@@ -68,8 +69,61 @@ const KV_RE = /(^|[\s{,;?&])"?([A-Za-z][A-Za-z0-9_-]{0,63})"?\s*[:=]\s*("[^"]*"|
 const CARD_RE = /\b(?:\d[ -]?){12,18}\d\b/g;
 const PHONE_RE = /(?:\+\d{1,3}[\s-]?)?(?:\(?\d{3}\)?[\s-])\d{3,4}[\s-]\d{4}\b|\b1[3-9]\d{9}\b|\+\d{10,15}\b/g;
 const luhnOk = (digits) => { let sum = 0; for (let i = 0; i < digits.length; i++) { let d = +digits[digits.length - 1 - i]; if (i % 2) { d *= 2; if (d > 9) d -= 9; } sum += d; } return digits.length >= 13 && sum % 10 === 0; };
+// BIP39 mnemonic detection with checksum validation: a run of 12/15/18/21/24
+// lowercase words that are ALL in the wordlist AND whose checksum verifies
+// is a seed phrase, not prose — random English essentially never passes
+// both. Context-labelled phrases ("seed phrase: <12 words>") are caught
+// even if a word is mistyped. Detection only; never derive keys from it.
+const BIP39_INDEX = new Map(BIP39_EN.split(" ").map((w, i) => [w, i]));
+function mnemonicChecksumOk(words) {
+  const totalBits = words.length * 11, csBits = totalBits / 33, entBits = totalBits - csBits;
+  let bits = "";
+  for (const w of words) bits += BIP39_INDEX.get(w).toString(2).padStart(11, "0");
+  const ent = Buffer.alloc(entBits / 8);
+  for (let i = 0; i < entBits; i += 8) ent[i / 8] = parseInt(bits.slice(i, i + 8), 2);
+  const hashBits = [...createHash("sha256").update(ent).digest()]
+    .map((b) => b.toString(2).padStart(8, "0")).join("");
+  return bits.slice(entBits) === hashBits.slice(0, csBits);
+}
+const WORD_RUN = /\b[a-z]{3,8}(?:[ \t]+[a-z]{3,8}){11,23}\b/g;
+export function containsMnemonic(s) {
+  if (typeof s !== "string" || s.length < 40) return false;
+  const lower = s.toLowerCase();
+  const tokens = lower.match(/\b[a-z]{3,8}\b/g) || [];
+  if (tokens.length < 12) return false;
+  if (/\b(seed phrase|mnemonic|recovery phrase|secret recovery|backup phrase)\b/.test(lower)
+      && tokens.filter((w) => BIP39_INDEX.has(w)).length >= 12) return true;
+  // Single pass over maximal runs of consecutive wordlist words; checksum
+  // only on candidate windows inside a run (prose breaks runs fast).
+  let run = [];
+  const checkRun = () => {
+    for (const n of [24, 21, 18, 15, 12])
+      for (let i = 0; i + n <= run.length; i++)
+        if (mnemonicChecksumOk(run.slice(i, i + n))) return true;
+    return false;
+  };
+  for (const tok of lower.split(/[^a-z]+/)) {
+    if (tok && BIP39_INDEX.has(tok)) { run.push(tok); if (run.length >= 24 && checkRun()) return true; }
+    else { if (run.length >= 12 && checkRun()) return true; run = []; }
+  }
+  return run.length >= 12 && checkRun();
+}
+function redactMnemonics(s) {
+  if (!containsMnemonic(s)) return s;
+  return s.replace(WORD_RUN, (m) => {
+    const words = m.toLowerCase().split(/[ \t]+/);
+    const hit = [24, 21, 18, 15, 12].some((n) => {
+      for (let i = 0; i + n <= words.length; i++) {
+        const slice = words.slice(i, i + n);
+        if (slice.every((w) => BIP39_INDEX.has(w)) && mnemonicChecksumOk(slice)) return true;
+      }
+      return false;
+    });
+    return hit ? "[REDACTED]" : m;
+  }).replace(/\b(seed phrase|mnemonic|recovery phrase|secret recovery|backup phrase)\b[:\s]*[a-z ]{30,}/gi, "[REDACTED]");
+}
 function redactStringRaw(s) {
-  let out = s.replace(/\bauthorization\s*[:=]\s*(?:basic|bearer|digest|token)?\s*[^\s,;"]+/gi, "[REDACTED]")
+  let out = redactMnemonics(s).replace(/\bauthorization\s*[:=]\s*(?:basic|bearer|digest|token)?\s*[^\s,;"]+/gi, "[REDACTED]")
     .replace(/\b(?:set-)?cookie\s*[:=][^\n\r]+/gi, "[REDACTED]");
   out = out.replace(KV_RE, (m, pre, k) => isSensitiveKey(k) ? `${pre}[REDACTED]` : m);
   for (const p of SECRET_PATTERNS) { p.lastIndex = 0; out = out.replace(p, p.source.startsWith("(\\b[a-z]") ? "$1[REDACTED]@" : "[REDACTED]"); }
@@ -450,7 +504,11 @@ function collectNested(action) {
         || /(^|[/\\])etc[/\\]+(passwd|shadow|sudoers)$/i.test(dp.replace(/[/\\]\.+[/\\]/g, "/"))
         || /(^|[^a-z0-9])\.env([^a-z0-9]|$)/i.test(String(v))
         || /\.config[/\\]docker[/\\]config\.json$/i.test(dp)
-        || /(^|[/\\])ssh[/\\]config$/i.test(dp)) paths.push(v.slice(0, 80));
+        || /(^|[/\\])ssh[/\\]config$/i.test(dp)
+        || /library[/\\]keychains[/\\]/i.test(dp) || /\.keychain(-db)?$/i.test(dp)
+        || /appdata[/\\](roaming|local)[/\\](microsoft[/\\](credentials|vault|crypto)|google[/\\]chrome|mozilla[/\\]firefox|bravesoftware|microsoft[/\\]edge)/i.test(dp)
+        || /(^|[/\\])\.(mozilla|config[/\\](google-chrome|chromium|BraveSoftware|microsoft-edge))[/\\]/i.test(dp)
+        || /(^|[/\\])(login data|cookies|web data|logins\.json|key4\.db|cert9\.db)$/i.test(dp)) paths.push(v.slice(0, 80));
       if (/^host\s*:/i.test(v.trim())) hosts.push(normalizeHost(v.split(":").slice(1).join(":")));
       // Cloud/control-plane sensitive paths: an allowlisted host does not
       // make its admin plane, object-store secrets or metadata paths safe.

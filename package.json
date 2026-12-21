@@ -1,6 +1,6 @@
 {
   "name": "gatekeeper-agent",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Deterministic permission gate + tamper-evident audit log for AI agents, with Terminal 3 DID identity binding",
   "main": "index.js",
   "directories": {
@@ -10,9 +10,20 @@
     "demo": "node src/gatekeeper.js --demo",
     "test": "node --test test/*.test.js",
     "bench": "node scripts/bench.mjs",
-    "example": "node examples/integration.mjs"
+    "example": "node examples/integration.mjs",
+    "quickstart": "node examples/quickstart.mjs"
   },
-  "keywords": [],
+  "keywords": [
+    "ai-agent",
+    "agent-safety",
+    "permission-gate",
+    "audit-log",
+    "human-approval",
+    "prompt-injection",
+    "terminal3",
+    "did",
+    "guardrails"
+  ],
   "author": "",
   "license": "MIT",
   "dependencies": {
@@ -20,6 +31,24 @@
   },
   "type": "module",
   "exports": {
-    ".": "./index.js"
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "bin": {
+    "gatekeeper": "src/gatekeeper.js"
+  },
+  "types": "index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "src/",
+    "examples/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
   }
 }

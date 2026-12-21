@@ -7,6 +7,32 @@ turns into an irreversible action with the owner's identity and wallet.
 
 Gatekeeper puts **deterministic code between the model and the world**:
 
+## Quickstart (5 minutes, no API key)
+
+```bash
+npm install
+npm run quickstart   # gate 3 actions, approve 1, verify the audit chain
+npm run demo         # 9 representative actions through the gate
+```
+
+```js
+import { createGate, AuditLog, DEFAULT_POLICY } from "gatekeeper-agent";
+const { gate } = createGate({
+  log: new AuditLog("audit.jsonl"),
+  policy: { ...DEFAULT_POLICY, allowedHosts: ["example.com"] },
+  maxActionsPerMinute: 60,          // runaway-loop velocity cap
+  maxSpendUsdPerHour: 50,           // cumulative spend velocity cap
+});
+const v = await gate({ type: "send_email", to: "team@example.com", personalData: true });
+// v.decision: "allow" | "require_approval" | "deny", with codes + reasons.
+// Only execute on allow, or after a human approves the exact action
+// digest via ApprovalStore (see examples/quickstart.mjs).
+```
+
+CLI for scripts/pipelines: `gatekeeper --stdin --json` reads JSONL actions,
+prints one JSON verdict per line, exit 0 = all allow, 3 = some held,
+4 = some denied.
+
 - **Policy engine** (`src/policy.js`) — FAIL CLOSED: only an explicit
   read-only allowlist runs free; unknown/malformed actions, irreversible
   actions, outbound messages, any spend (any amount field, any sign),
@@ -81,6 +107,17 @@ Gatekeeper puts **deterministic code between the model and the world**:
   created through an organisation (`@terminal3/t3n-sdk`), so decisions are
   attributable to an agent DID and usage is metered in T3 credits. Without a
   key it runs in a clearly labelled offline mode with identical decisions.
+- **Velocity caps** — `createGate()` wraps `gate()` with rolling-window
+  limits (`maxActionsPerMinute`, `maxSpendUsdPerHour`): a runaway or
+  prompt-injected agent loop is held by rate even when each single action
+  looks innocent. Caps fail closed as `require_approval`
+  (`VELOCITY_LIMIT` / `SPEND_VELOCITY` codes).
+- **Mnemonic detection** — checksum-valid BIP39 seed phrases (12–24 words,
+  English wordlist) are held and redacted wherever they appear, including
+  split across payload fields; context-labelled phrases ("seed phrase: …")
+  are caught even with a typo. Ordinary prose and bad-checksum word runs
+  pass. Credential-store paths (macOS Keychain, Windows Credential
+  Manager, Chrome/Firefox/Edge/Brave profiles) are sensitive paths.
 - **Honest analytics** — `analytics()` counts only decisions that actually
   happened, per unique agent DID. No synthetic users, ever.
 
@@ -88,13 +125,16 @@ Gatekeeper puts **deterministic code between the model and the world**:
 
 ```bash
 npm install
-npm test                 # 71 tests: fail-closed, red-team bypass constructions, redaction corpus, chain/HMAC/anchor attacks,
+npm test                 # 79 tests: fail-closed, red-team bypass constructions, redaction corpus, chain/HMAC/anchor attacks,
                          # approval binding + two-phase + clock skew, policy merge + shadow mode,
+                         # BIP39 mnemonic detection, velocity caps, CLI stdin/JSON/exit codes,
                          # seeded property tests (2,000 random actions) and chaos inputs
+npm run quickstart       # 5-minute embed example (no API key)
 npm run demo             # 9 representative agent actions through the gate
 node examples/integration.mjs   # embed gate() + approval flow in your agent
 node scripts/bench.mjs          # decision/redaction/verify benchmarks
 node src/gatekeeper.js '{"type":"purchase","amountUsd":9.99}'
+echo '{"type":"search_web","query":"hackathons"}' | node src/gatekeeper.js --stdin --json
 node src/gatekeeper.js --verify      # check the audit chain
 node src/gatekeeper.js --analytics   # traction proof export
 ```
@@ -113,12 +153,32 @@ The gate is never the bottleneck next to a model call.
 
 ## Terminal 3 integration
 
-1. Get a key + test credits from the claim page linked at
-   https://docs.terminal3.io/developers/adk/get-started/prerequisites/request-test-tokens
-2. `export T3N_API_KEY=... T3N_ENV=testnet`
-3. First run creates the organisation and agent; store the printed
-   `ORG_DID` / `AGENT_DID` (creation is not idempotent) and the agent apiKey
-   encrypted. Fund the agent from your balance before contract calls.
+The claimed `T3N_API_KEY` is an Ethereum secp256k1 **private key**, not a
+bearer token: the SDK uses it locally to sign the login challenge and it
+must never leave your machine. Never send it as an `Authorization` header,
+paste it in chat, or commit it. A key generated outside the claim page
+starts with zero credits and cannot pay for org/agent creation.
+
+1. Get a key + test credits from https://www.terminal3.io/claim-page
+   (work-email sign-in; the key is shown once — store it in a password
+   manager / secret vault).
+2. Prove it and read back your canonical DID (authenticate only, no
+   org/agent creation, no credit spend). In your own terminal:
+   ```bash
+   npm install
+   node examples/t3-whoami.mjs        # hidden prompt; key never echoed
+   # or: export T3N_API_KEY=0x... T3N_ENV=testnet && node examples/t3-whoami.mjs
+   # equivalent CLI: npx t3n whoami --env testnet
+   ```
+   It prints `did:t3n:<40 hex>`. Always read the DID back from the
+   network like this; never derive or hard-code it.
+3. Full binding: `bindIdentity()` authenticates, then creates the
+   organisation and agent on first run. Store the printed `ORG_DID` /
+   `AGENT_DID` and the returned `agentApiKey` encrypted (creation is not
+   idempotent and is metered in credits); set them in the environment on
+   later runs so nothing is re-created. Fund the agent from your balance
+   before contract calls. `authenticateOnly()` is exported for step 2
+   from code.
 
 ## Why this fits Build+Scale
 
@@ -134,7 +194,9 @@ agent may do at all, and proves afterwards what it did.
 - Anchoring proves integrity only if the sink is genuinely append-only
   and separately permissioned (deployment property, not code).
 - Redaction is pattern-based: novel secret formats can slip until added
-  to the regression corpus in `test/hardening.test.js`.
+  to the regression corpus in `test/hardening.test.js`. Mnemonic detection
+  covers the English BIP39 list with checksum; other languages / split
+  shares (Shamir) are not detected.
 - Offline mode (no `T3N_API_KEY`) makes identical decisions but carries
   no DID attribution; analytics never counts offline pseudo-DIDs as users.
 - The audit log serializes appends with an exclusive lock file and
