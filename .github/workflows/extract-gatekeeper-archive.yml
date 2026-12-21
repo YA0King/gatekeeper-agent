@@ -1,0 +1,44 @@
+name: Extract gatekeeper archive
+"on":
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  extract:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract archive and push project files
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="gatekeeper-agent-upload.zip"
+          test -f "$archive"
+          mv "$archive" /tmp/gatekeeper-archive.zip
+          rm -rf /tmp/extracted
+          mkdir -p /tmp/extracted
+          unzip -q -o /tmp/gatekeeper-archive.zip -d /tmp/extracted
+          rm -rf /tmp/extracted/__MACOSX /tmp/extracted/.git
+          find /tmp/extracted -name .DS_Store -delete
+          shopt -s dotglob nullglob
+          entries=(/tmp/extracted/*)
+          src=/tmp/extracted
+          if [ "${#entries[@]}" -eq 1 ] && [ -d "${entries[0]}" ]; then
+            if [ -n "$(find "${entries[0]}" -maxdepth 1 \( -iname 'readme*' -o -iname 'license*' -o -iname 'licence*' \) -print -quit)" ]; then
+              src="${entries[0]}"
+            fi
+          fi
+          rm -rf "$src/.git" "$src/__MACOSX"
+          echo "Files to publish:"
+          (cd "$src" && find . -type f -print | sort)
+          rm -f .github/workflows/extract-gatekeeper-archive.yml
+          rmdir .github/workflows .github 2>/dev/null || true
+          cp -a "$src"/. ./
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "Add gatekeeper-agent project files"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
