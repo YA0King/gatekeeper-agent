@@ -101,7 +101,7 @@ test("redteam: approval flood cap, sane TTLs, approver required", () => {
   const store = new ApprovalStore(60_000, { maxPending: 3 });
   const action = { type: "send_email" };
   const ids = [store.request(action), store.request(action), store.request(action)];
-  assert.throws(() => store.request(action), /too many pending/);
+  assert.deepEqual(store.request(action).ok, false); // round36: quota refusal is {ok:false}, not a throw
   assert.equal(store.approve(ids[0], "").ok, false);
   assert.equal(store.approve(ids[0], "human").ok, true);
   assert.throws(() => new ApprovalStore(NaN), TypeError); // garbage TTL fails closed, never silently defaults

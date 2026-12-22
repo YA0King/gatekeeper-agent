@@ -8,11 +8,12 @@
   },
   "scripts": {
     "demo": "node src/gatekeeper.js --demo",
-    "test": "node --test test/*.test.js",
+    "test": "for f in test/*.test.js; do node --test \"$f\" || exit 1; done",
     "bench": "node scripts/bench.mjs",
     "example": "node examples/integration.mjs",
     "quickstart": "node examples/quickstart.mjs",
-    "fuzz": "node scripts/fuzz.mjs 50000"
+    "fuzz": "node scripts/fuzz.mjs 50000",
+    "test:parallel": "node --test test/*.test.js"
   },
   "keywords": [
     "ai-agent",

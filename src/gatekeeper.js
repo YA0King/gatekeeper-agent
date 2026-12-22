@@ -7,7 +7,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
-import { evaluate, evaluateShadow, redact, snapshotAction, snapshotDigest, snapshotDigestOf, parseActionJson, spendAmountOf, DEFAULT_POLICY, POLICY_KEYS, isMalformedAllowlistEntry, isPrivateHost } from "./policy.js";
+import { evaluate, evaluateShadow, redact, snapshotAction, snapshotDigest, snapshotDigestOf, parseActionJson, spendAmountOf, DEFAULT_POLICY, POLICY_KEYS, isMalformedAllowlistEntry, isPrivateHost, withScanDeadline, SCAN_BUDGET_MS } from "./policy.js";
 import { AuditLog } from "./audit.js";
 import { authenticateOnly } from "./t3.js";
 
@@ -19,7 +19,12 @@ const AUDIT_PATH = process.env.GATEKEEPER_AUDIT || "audit.jsonl";
 // THAT frozen copy — executing the raw object reopens getter/mutation TOCTOU.
 const GATE_OPTS = new Set(["policy","shadowPolicy","log","identity"]);
 const CREATE_GATE_OPTS = new Set([...GATE_OPTS, "maxActionsPerMinute","maxSpendUsdPerHour","maxEgressBytesPerMinute","now"]);
-export async function gate(rawAction, opts = {}) {
+// Round-38: ONE total scan deadline spans evaluate + audit append
+// (redact/scan inside) + final redact; phases no longer each mint 5s.
+export function gate(rawAction, opts = {}) {
+  return withScanDeadline(SCAN_BUDGET_MS, () => gateInner(rawAction, opts));
+}
+async function gateInner(rawAction, opts = {}) {
   // Typo'd option (polciy, maxSpendUsdPerHou) must not silently fall back
   // to defaults — that is how a spend cap quietly becomes unlimited.
   let optsBad = false;
@@ -29,7 +34,9 @@ export async function gate(rawAction, opts = {}) {
     try { await opts.log?.append({ agentDid: opts.identity?.agentDid, action: { type: "unknown" }, decision: "deny", reasons: ["unknown gate option (config fail-closed)"] }); } catch {}
     return { decision: "deny", reasons: ["unknown gate option (config fail-closed: check for typos)"], codes: ["MALFORMED_CONFIG"] };
   }
-  const { policy = DEFAULT_POLICY, shadowPolicy = null, log, identity } = opts ?? {};
+  let policy = DEFAULT_POLICY, shadowPolicy = null, log, identity;
+  try { ({ policy = DEFAULT_POLICY, shadowPolicy = null, log, identity } = opts ?? {}); }
+  catch { return { decision: "deny", reasons: ["gate options could not be read (fail-closed)"], codes: ["MALFORMED_CONFIG"] }; } // throwing option getter must not reject past the gate
   let action;
   try { action = snapshotAction(rawAction); } // one frozen copy decides + logs
   catch { // hostile Proxy traps etc.: never throw at the caller, never allow
@@ -185,20 +192,54 @@ export function createGate(opts = {}) {
   };
   const prune = (t) => {
     prunePending(t);
-    while (stampHead < stamps.length && stamps[stampHead] <= t - 60_000) stampHead++;
+    while (stampHead < stamps.length && stamps[stampHead].t <= t - 60_000) stampHead++;
     if (stampHead > 1024 && stampHead * 2 > stamps.length) { stamps.splice(0, stampHead); stampHead = 0; }
     while (spendHead < spendQueue.length && spendQueue[spendHead].t <= t - 3_600_000) {
-      spendTotal -= spendQueue[spendHead].amt; spendHead++;
+      spendTotal -= spendQueue[spendHead].amt; spendQueue[spendHead].dead = true; spendHead++;
     }
     if (spendHead > 1024 && spendHead * 2 > spendQueue.length) { spendQueue.splice(0, spendHead); spendHead = 0; }
     while (egressHead < egressQueue.length && egressQueue[egressHead].t <= t - 60_000) {
       egressTotal -= egressQueue[egressHead].bytes; egressHead++;
     }
     if (egressHead > 1024 && egressHead * 2 > egressQueue.length) { egressQueue.splice(0, egressHead); egressHead = 0; }
+    if (spendTotal < 0) spendTotal = 0; // defense: totals never negative
+    if (egressTotal < 0) egressTotal = 0;
   };
   const totalSpent = () => spendTotal + pendingTotal;
-  return {
-    async gate(rawAction) {
+  // Ordered insertion: a clock rollback must not park a fresh entry
+  // behind a future-dated head, where head-pointer prune can never
+  // reach it (expired spend kept counting / cap false-positives).
+  const insertSorted = (queue, head, entry) => {
+    // Binary search (round37): clock-rollback floods made the linear
+    // tail scan O(n^2) in JS; splice memmove is native.
+    let lo = head, hi = queue.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1;
+      if (queue[mid].t <= entry.t) lo = mid + 1; else hi = mid; }
+    queue.splice(lo, 0, entry);
+  };
+  // Round-37 recordSpend queue cap: past 4096 live entries, recorded
+  // spend merges into per-minute buckets (total unchanged; bucket
+  // stamped at minute end, so expiry overcounts by <60s — the safe
+  // direction). Gate/reserve entries are never merged (rollback and
+  // restamp hold object references to them).
+  const spendBuckets = new Map();
+  const recordSpendEntry = (t, amt) => {
+    if (spendQueue.length - spendHead > 4096) {
+      const bucket = Math.floor(t / 60_000);
+      const existing = spendBuckets.get(bucket);
+      if (existing && !existing.dead) { existing.amt += amt; spendTotal += amt; return; }
+      const entry = { t: (bucket + 1) * 60_000 - 1, amt, merged: true };
+      spendBuckets.set(bucket, entry);
+      if (spendBuckets.size > 8192) for (const [b, e] of spendBuckets) if (e.dead) spendBuckets.delete(b);
+      insertSorted(spendQueue, spendHead, entry); spendTotal += amt; return;
+    }
+    insertSorted(spendQueue, spendHead, { t, amt }); spendTotal += amt;
+  };
+  const gateObj = {
+    gate(rawAction) { // round38 total deadline across evaluate+audit+redact (closure, destructuring-safe)
+      return withScanDeadline(SCAN_BUDGET_MS, () => gateObj._gateInner(rawAction));
+    },
+    async _gateInner(rawAction) {
       const t = now();
       if (!Number.isFinite(t)) {
         try { await gateOpts.log.append({ agentDid: gateOpts.identity?.agentDid, action: { type: "unknown" }, decision: "deny", reasons: ["clock returned non-finite time (fail-closed)"] }); } catch {}
@@ -225,7 +266,7 @@ export function createGate(opts = {}) {
         return { decision: "require_approval", reasons: [`velocity cap: ${perMin} actions/minute exceeded (runaway-loop guard; ${velocitySuppressed} held since crossing, audit-logged at crossing)`], codes: ["VELOCITY_LIMIT"] };
       }
       velocitySuppressed = 0;
-      stamps.push(t);
+      const stampEntry = { t }; insertSorted(stamps, stampHead, stampEntry); // own entry: concurrent slow audits must each restamp THEMSELVES, not stamps[last]
       // Snapshot once: spend accounting must read the same frozen action
       // the gate decided on, never re-read getters on the raw object.
       let snap;
@@ -257,26 +298,61 @@ export function createGate(opts = {}) {
         const bytes = egressBytesOf(snap, egressCap);
         if (bytes > 0 && egressTotal + bytes > egressCap)
           verdict = { decision: "require_approval", reasons: [`egress velocity cap: ${egressTotal} + ${bytes} bytes exceeds ${egressCap} bytes/minute (chunked-exfil guard)`], codes: ["EGRESS_VELOCITY"] };
-        else if (bytes > 0) { egressEntry = { t, bytes }; egressQueue.push(egressEntry); egressTotal += bytes; }
+        else if (bytes > 0) { egressEntry = { t, bytes }; insertSorted(egressQueue, egressHead, egressEntry); egressTotal += bytes; }
       }
       // Reserve the spend synchronously BEFORE awaiting the audit append:
       // concurrent gate() calls must see each other's spend, or all of
       // them pass the cap check during the await window.
       let spendEntry = null;
-      if (verdict.decision === "allow" && spendCap != null && spendAmt > 0) { spendEntry = { t, amt: spendAmt }; spendQueue.push(spendEntry); spendTotal += spendAmt; }
+      if (verdict.decision === "allow" && spendCap != null && spendAmt > 0) { spendEntry = { t, amt: spendAmt }; insertSorted(spendQueue, spendHead, spendEntry); spendTotal += spendAmt; }
       let entry;
       try {
         entry = await gateOpts.log.append({ agentDid: gateOpts.identity?.agentDid, action: snap, decision: verdict.decision, reasons: verdict.reasons });
         if (!entry || entry.seq < 0 || !Number.isSafeInteger(entry.seq) || !/^[0-9a-f]{64}$/.test(entry.hash || "")) throw new Error("audit append uncommitted");
       } catch {
-        if (spendEntry) { spendTotal -= spendEntry.amt; spendEntry.amt = 0; } // cancelled in place; prune reaps it at the head
-        if (egressEntry) { egressTotal -= egressEntry.bytes; egressEntry.bytes = 0; }
+        // Cancel in place; prune reaps it at the head. If a concurrent
+        // call already pruned it during the slow audit, its amount was
+        // already subtracted — subtracting again drove totals negative
+        // and let later spend/egress bust the cap.
+        if (spendEntry) { if (spendQueue.indexOf(spendEntry) >= spendHead) spendTotal -= spendEntry.amt; spendEntry.amt = 0; }
+        if (egressEntry) { if (egressQueue.indexOf(egressEntry) >= egressHead) egressTotal -= egressEntry.bytes; egressEntry.bytes = 0; }
         return { decision: "deny", reasons: ["audit log unavailable (fail-closed: unlogged actions do not run)"], codes: ["AUDIT_UNAVAILABLE"] };
       }
       { const done = now(); if (Number.isFinite(done)) { // slow audit must not age the reservation out of its window
-          if (spendEntry) { if (spendEntry.t <= done - 3_600_000 && spendQueue.indexOf(spendEntry) >= 0 && spendQueue.indexOf(spendEntry) < spendHead) spendTotal += spendEntry.amt; spendEntry.t = done; }
-          if (egressEntry) { if (egressEntry.t <= done - 60_000 && egressQueue.indexOf(egressEntry) >= 0 && egressQueue.indexOf(egressEntry) < egressHead) egressTotal += egressEntry.bytes; egressEntry.t = done; }
-          if (stamps.length) stamps[stamps.length - 1] = Math.max(stamps[stamps.length - 1], done); } }
+          // Restamp AND requeue at the tail: leaving the entry at the head
+          // with a fresh t blocks head-pointer pruning of every later,
+          // already-expired entry behind it (velocity false positives).
+          const restamp = (queue, head, entry, windowMs, onRevive) => {
+            const i = queue.indexOf(entry);
+            if (i < 0) return head;
+            if (i < head) { // already pruned during the slow audit: splice OUT of the dead head region and requeue live, or prune can never subtract it again (permanent total leak)
+              queue.splice(i, 1); head--;
+              // Prune already subtracted this entry, so requeueing it
+              // live MUST re-add unconditionally: gating on
+              // entry.t <= done-window let a clock rollback (done
+              // back near entry.t) skip the revive, and the later
+              // prune subtracted a second time — negative totals,
+              // cap bypassed.
+              onRevive();
+              entry.t = Math.max(entry.t, done);
+              let j = queue.length;
+              while (j > head && queue[j - 1].t > entry.t) j--;
+              queue.splice(j, 0, entry);
+              return head;
+            }
+            queue.splice(i, 1);
+            entry.t = Math.max(entry.t, done);
+            let j = queue.length;
+            while (j > head && queue[j - 1].t > entry.t) j--; // keep t-order under clock rollback
+            queue.splice(j, 0, entry);
+            return head;
+          };
+          if (spendEntry) spendHead = restamp(spendQueue, spendHead, spendEntry, 3_600_000, () => { spendTotal += spendEntry.amt; });
+          if (egressEntry) egressHead = restamp(egressQueue, egressHead, egressEntry, 60_000, () => { egressTotal += egressEntry.bytes; });
+          // Own stamp pruned during slow audit: restamp requeues it
+          // live in t-order (a bare push parked it behind future
+          // stamps where head-prune could not reach it in order).
+          stampHead = restamp(stamps, stampHead, stampEntry, 60_000, () => {}); } }
       return redact({ ...verdict, ...(shadow ? { shadow } : {}), seq: entry.seq, hash: entry.hash, snapshotDigest: snapshotDigestOf(snap) });
     },
     // Pending-approval budget reservation: without it, N held actions can
@@ -310,8 +386,12 @@ export function createGate(opts = {}) {
       pendingSpends.delete(id); pendingTotal -= e.amt;
       // The spend executes NOW: stamp at commit so a reservation made
       // >1h ago (or at minute 59) cannot fall out of the rolling window
-      // the moment it is committed.
-      spendQueue.push({ t, amt: e.amt }); spendTotal += e.amt;
+      // the moment it is committed. Round-38: route through
+      // recordSpendEntry so commit floods merge into per-minute
+      // buckets past 4096 live entries like recordSpend (commit
+      // entries hold no external references; total exact, bucket
+      // expiry overcounts <60s).
+      recordSpendEntry(t, e.amt);
       return { ok: true, amt: e.amt };
     },
     releaseSpend(id) {
@@ -334,7 +414,7 @@ export function createGate(opts = {}) {
       const t = now();
       if (!Number.isFinite(t)) return { ok: false, overCap: true, actionsLastMinute: stampCount(), spendLastHourUsd: 0, velocitySuppressed };
       const amt = spendAmountOf(action);
-      if (amt > 0 && Number.isFinite(amt)) { spendQueue.push({ t, amt }); spendTotal += amt; }
+      if (amt > 0 && Number.isFinite(amt)) recordSpendEntry(t, amt);
       prune(t);
       const total = totalSpent();
       const overCap = spendCap != null && total > spendCap;
@@ -355,6 +435,7 @@ export function createGate(opts = {}) {
         velocitySuppressed };
     },
   };
+  return gateObj;
 }
 
 const DEMO_POLICY = { ...DEFAULT_POLICY, allowedHosts: ["example.com"] };
@@ -462,10 +543,26 @@ async function main() {
     // complete-looking prefix that arrived before the limit tripped.
     if (oversized) { console.error("[gatekeeper] stdin input exceeds 5MB limit (rejected whole, nothing gated)"); return 2; }
     actions = [];
-    for (const line of text.replace(/^\uFEFF/, "").split("\n").filter((l) => l.trim())) {
-      try { actions.push(parseActionJson(line.replace(/^\uFEFF/, ""))); }
-      catch { console.error("[gatekeeper] invalid JSON line (input not echoed)"); return 2; }
-    }
+    { const lines = text.replace(/^\uFEFF/, "").split("\n").filter((l) => l.trim());
+      // Round-38 batch parse bound: lines past the velocity cap + the
+      // 1000-line suppression-print window are counted, never gated or
+      // printed — parsing all 5MB first was pure flood amplification.
+      // They are kept as unparsed placeholders so the batch count /
+      // suppressed total stays exact. Boundary: malformed JSON in the
+      // counted-only tail no longer fails the batch (it is never
+      // gated); malformed JSON within the parsed window still exit 2
+      // before anything is gated. A garbage cap env falls back to the
+      // default window here; the strict cap validation below still
+      // exit-2s before any gating.
+      const rawCap = process.env.GATEKEEPER_MAX_ACTIONS_PER_MINUTE;
+      const capN = rawCap !== undefined && /^\d+$/.test(rawCap) && Number.isSafeInteger(Number(rawCap))
+        ? Number(rawCap) : 60;
+      const parseLimit = capN + 1001;
+      for (let i = 0; i < lines.length; i++) {
+        if (i >= parseLimit) { actions.push({ __gatekeeper_unparsed_line: true }); continue; }
+        try { actions.push(parseActionJson(lines[i].replace(/^\uFEFF/, ""))); }
+        catch { console.error("[gatekeeper] invalid JSON line (input not echoed)"); return 2; }
+      } }
     if (!actions.length) { console.error("[gatekeeper] no actions on stdin"); return 2; }
   } else if (!fileMode) {
     try { actions = [parseActionJson(arg.replace(/^\uFEFF/, ""))]; }

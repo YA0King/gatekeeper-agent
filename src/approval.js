@@ -43,6 +43,7 @@ function hasMarker(v, seen = new WeakSet()) {
   if (!v || typeof v !== "object" || seen.has(v)) return false;
   seen.add(v);
   if (Object.hasOwn(v, "__gatekeeper_budget_exceeded")) return true;
+  if (v.__gatekeeper_oversized_string === true) return true; // round38: capped string is not executable as approved
   return Object.values(v).some((x) => hasMarker(x, seen));
 }
 function approvalDigest(value) {
@@ -95,14 +96,36 @@ export class ApprovalStore {
     this.now = () => { const t = rawNow(); if (!Number.isFinite(t)) throw new TypeError("ApprovalStore clock returned non-finite time (fail-closed)"); return t; };
     this.pending = new Map(); this.reserved = new Map();
     this._perAgent = new Map(); // pending+reserved count per agentDid (quota check is O(1), not a full scan)
+    // Round-34 anti-starvation: rotating fresh DIDs (or null-agent
+    // requests) each stay under the per-agent quota yet fill the
+    // global cap. Unestablished identities (never approved/committed
+    // in this store) share a cohort cap that reserves ~20% of a
+    // large maxPending for established agents. Small caps keep the
+    // legacy exact behaviour. A first-seen legitimate DID during a
+    // flood is indistinguishable from rotation — documented boundary.
+    this._established = new Map(); // agentDid -> seq, bounded LRU
+    this._cohortCount = 0;
   }
   _countAgent(agentDid, delta) {
     if (!agentDid) return;
     const n = (this._perAgent.get(agentDid) || 0) + delta;
     if (n <= 0) this._perAgent.delete(agentDid); else this._perAgent.set(agentDid, n);
   }
-  _delPending(id) { const p = this.pending.get(id); if (p) { this.pending.delete(id); this._countAgent(p.agentDid, -1); } }
-  _delReserved(id) { const r = this.reserved.get(id); if (r) { this.reserved.delete(id); this._countAgent(r.token.agentDid, -1); } }
+  _delPending(id) { const p = this.pending.get(id); if (p) { this.pending.delete(id); this._countAgent(p.agentDid, -1); if (p.cohort) this._cohortCount--; } }
+  _delReserved(id) { const r = this.reserved.get(id); if (r) { this.reserved.delete(id); this._countAgent(r.token.agentDid, -1); if (r.token.cohort) this._cohortCount--; } }
+  _markEstablished(agentDid) {
+    if (!agentDid) return;
+    this._established.delete(agentDid);
+    this._established.set(agentDid, 1);
+    if (this._established.size > 4096) this._established.delete(this._established.keys().next().value);
+  }
+  _cohortCap() {
+    // No established agent to protect yet: full capacity stays usable
+    // (legacy flood-capacity contract). Once an agent is established,
+    // the reserve binds rotating/null floods.
+    if (this.maxPending < 20 || this._established.size === 0) return this.maxPending;
+    return this.maxPending - Math.max(2, Math.ceil(this.maxPending * 0.2));
+  }
   // Opportunistic expiry (M3): reads also clean up, not only request().
   // Front-prune is amortized (insertion order ~ expiry order); a throttled
   // full prune catches rollback-reinserted tokens out of order.
@@ -127,10 +150,30 @@ export class ApprovalStore {
   // must present the identical context. An approval granted under one
   // policy/session can never be spent under another.
   request(action, agentDid = null, context = null) {
-    if (agentDid !== null && agentDid !== undefined && (typeof agentDid !== "string" || !agentDid.trim()))
-      throw new TypeError("agentDid must be a non-empty string when provided");
-    // Digest FIRST: getters in the action run here, before any cap
-    // accounting, so recursive request() calls cannot sneak past it.
+    if (agentDid !== null && agentDid !== undefined && (typeof agentDid !== "string" || agentDid.length > 512 || !agentDid.trim()))
+      throw new TypeError("agentDid must be a non-empty string of at most 512 chars when provided"); // round37: a 5MB DID was stored whole per pending approval (heap flood)
+    // Round-38 quota PRECHECK before snapshot/digest: a full store
+    // refuses a flood without paying snapshot+hash per request (and
+    // without running action getters). The post-digest quota recheck
+    // below still binds: getters that recursively request() during
+    // digest cannot sneak past the cap.
+    this._pruneExpired();
+    const storedDid = typeof agentDid === "string" ? agentDid.trim() : null; // store trimmed: " did:x " and "did:x" are one agent for quota/binding
+    const cohort = !storedDid || !this._established.has(storedDid);
+    // Quota refusal is a value, not a throw (round36): like the
+    // snapshot failure below, callers checking typeof id === "string"
+    // see the refusal and never a token; a flood must not crash the
+    // gate loop that is trying to hold actions for a human.
+    const quotaWhy = () => {
+      if (this.pending.size + this.reserved.size >= this.maxPending)
+        return "too many pending approvals (fail-closed)";
+      if (cohort && this._cohortCount >= this._cohortCap())
+        return "too many pending approvals from unestablished agents (fail-closed; established-agent reserve)";
+      if (storedDid && (this._perAgent.get(storedDid) || 0) >= Math.max(10, Math.ceil(this.maxPending / 10)))
+        return "too many pending approvals for this agent (fail-closed)";
+      return null;
+    };
+    { const why = quotaWhy(); if (why) return { ok: false, why }; }
     // Snapshot-then-digest, same form reserve() computes (see above).
     // A hostile Proxy (throwing ownKeys/getPrototypeOf traps) must not
     // throw through the caller: fail closed as {ok:false} (callers
@@ -141,25 +184,17 @@ export class ApprovalStore {
       contextDigest = context == null ? null : approvalDigest(context).digest;
     } catch { return { ok: false, why: "action could not be snapshotted/digested (fail-closed)" }; }
     this._pruneExpired();
-    if (this.pending.size + this.reserved.size >= this.maxPending)
-      throw new Error("too many pending approvals (fail-closed)");
-    if (agentDid) { // per-agent quota: one flooder must not starve everyone
-      const perAgent = Math.max(10, Math.ceil(this.maxPending / 10));
-      if ((this._perAgent.get(agentDid.trim()) || 0) >= perAgent) throw new Error("too many pending approvals for this agent (fail-closed)");
-    }
+    { const why = quotaWhy(); if (why) return { ok: false, why }; }
     const id = randomBytes(16).toString("hex");
     const issuedAt = this.now(); // caller clock may re-enter request(): recheck quota after it
-    if (this.pending.size + this.reserved.size >= this.maxPending)
-      throw new Error("too many pending approvals (fail-closed)");
-    if (agentDid && (this._perAgent.get(agentDid.trim()) || 0) >= Math.max(10, Math.ceil(this.maxPending / 10)))
-      throw new Error("too many pending approvals for this agent (fail-closed)");
-    const storedDid = typeof agentDid === "string" ? agentDid.trim() : null; // store trimmed: " did:x " and "did:x" are one agent for quota/binding
+    { const why = quotaWhy(); if (why) return { ok: false, why }; }
     this.pending.set(id, {
       digest, contextDigest,
-      agentDid: storedDid, rollbacks: 0, failedReserves: 0,
+      agentDid: storedDid, rollbacks: 0, failedReserves: 0, cohort,
       issuedAt, expires: issuedAt + this.ttlMs, approvedBy: null,
     });
     this._countAgent(storedDid, 1);
+    if (cohort) this._cohortCount++;
     return id;
   }
   _live(p, t = null) { if (t === null) t = this.now(); return t >= p.issuedAt - this.clockSkewMs && t <= p.expires + this.clockSkewMs; }
@@ -171,14 +206,25 @@ export class ApprovalStore {
     if (p && this._notYetValid(p, tNow)) return { ok: false, why: "approval not yet valid (clock skew — retry after clock sync)", retryable: true };
     if (!p || !this._live(p, tNow)) return { ok: false, why: "unknown or expired approval" };
     if (p.approvedBy) return { ok: false, why: "already approved (approver cannot be swapped)" };
-    if (typeof approver !== "string" || !approver.trim()) return { ok: false, why: "approver identity (string) required" };
-    const normId = (x) => skeleton(String(x).normalize("NFKC")).toLowerCase().replace(/[^a-z0-9]/g, "");
-    if (p.agentDid && (p.agentDid === approver.trim()
-        || (normId(p.agentDid) && normId(p.agentDid) === normId(approver))))
+    if (typeof approver !== "string") return { ok: false, why: "approver identity (string) required" };
+    // Round-37: slice BEFORE trim/normId/regex — a 20MB approver was
+    // fully normalized before truncation. Stored identity caps at
+    // 200 chars anyway; a longer approver is judged on its head
+    // (self-approval padding past the window fails closed as empty
+    // or mismatched, never approves).
+    const approverB = approver.length > 4096 ? approver.slice(0, 4096) : approver;
+    if (!approverB.trim()) return { ok: false, why: "approver identity (string) required" };
+    // NFD + strip combining marks BEFORE skeleton/NFKC: "a\u0301gent"
+    // NFKC-composes to "\u00e1gent" and the mark survives as a letter
+    // that [^a-z0-9] then deletes, dodging the self-approval check.
+    const normId = (x) => skeleton(String(x).normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFKC")).toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (p.agentDid && (p.agentDid === approverB.trim()
+        || (normId(p.agentDid) && normId(p.agentDid) === normId(approverB))))
       return { ok: false, why: "agent cannot approve its own action (self-approval, alias-normalized)" };
-    const cleaned = approver.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "").trim();
+    const cleaned = approverB.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "").trim();
     if (!cleaned) return { ok: false, why: "approver identity empty after control-character cleaning" };
-    p.approvedBy = redact(approver) !== approver ? "[REDACTED]" : cleaned.slice(0, 200);
+    p.approvedBy = redact(approverB.slice(0, 512)) !== approverB.slice(0, 512) ? "[REDACTED]" : cleaned.slice(0, 200); // redact window covering stored 200, not 64KB identity (round33)
+    this._markEstablished(p.agentDid);
     return { ok: true };
   }
   // Atomic single-use: the token is claimed (deleted) synchronously before
@@ -212,7 +258,7 @@ export class ApprovalStore {
       if (++p.failedReserves >= 5) { this._delPending(id); return { ok: false, why: why + " (token burned after repeated failed reserves)" }; }
       return { ok: false, why };
     };
-    if (p.agentDid && (typeof agentDid !== "string" || !digestEqual(p.agentDid, agentDid.trim())))
+    if (p.agentDid && (typeof agentDid !== "string" || agentDid.length > 4096 || !digestEqual(p.agentDid, agentDid.trim()))) // stored DID <=512; oversized presenter fails closed without a 20MB trim
       return failProbe("agent identity does not match approval");
     // Getter reentrancy: context/action getters run below, BEFORE the
     // claim. A getter that re-enters reserve() for the same token used
@@ -250,7 +296,7 @@ export class ApprovalStore {
       try { deadline = tNow + this.reserveTtlMs; }
       catch { return { ok: false, why: "clock returned non-finite time (fail-closed)", retryable: true }; }
       this.pending.delete(id); // atomic claim (count carries over to reserved)
-      if (!digestEqual(d, p.digest)) { this._countAgent(p.agentDid, -1);
+      if (!digestEqual(d, p.digest)) { this._countAgent(p.agentDid, -1); if (p.cohort) this._cohortCount--;
         return { ok: false, why: "action does not match approved digest (token burned)" }; }
       const reservationId = randomBytes(16).toString("hex");
       this.reserved.set(reservationId, { token: p, deadline, action: bound });
@@ -273,6 +319,7 @@ export class ApprovalStore {
       this._delReserved(reservationId);
       if (lapsed)
         return { ok: false, why: "reservation lapsed or approval expired (token burned; reconcile manually)" };
+      this._markEstablished(r.token.agentDid);
       return { ok: true, approver: r.token.approvedBy, action: r.action };
     } finally { r._settling = false; }
   }
@@ -286,12 +333,15 @@ export class ApprovalStore {
       if (this._notYetValid(r.token, tNow)) return { ok: false, why: "approval not yet valid (clock skew — retry after clock sync)", retryable: true }; // keep the reservation
       const lapsed = tNow > r.deadline + this.clockSkewMs || !this._live(r.token, tNow);
       this.reserved.delete(reservationId); // count carries back to pending on re-issue
-      if (lapsed) { this._countAgent(r.token.agentDid, -1);
+      if (lapsed) { this._countAgent(r.token.agentDid, -1); if (r.token.cohort) this._cohortCount--;
         return { ok: false, why: "reservation lapsed or approval expired (token burned)" }; }
-      if ((r.token.rollbacks = (r.token.rollbacks || 0) + 1) > 3) { this._countAgent(r.token.agentDid, -1);
+      if ((r.token.rollbacks = (r.token.rollbacks || 0) + 1) > 3) { this._countAgent(r.token.agentDid, -1); if (r.token.cohort) this._cohortCount--;
         return { ok: false, why: "rollback limit exceeded (token burned)" }; }
-      if (this.pending.size + this.reserved.size >= this.maxPending) { this._countAgent(r.token.agentDid, -1);
+      if (this.pending.size + this.reserved.size >= this.maxPending) { this._countAgent(r.token.agentDid, -1); if (r.token.cohort) this._cohortCount--;
         return { ok: false, why: "pending approval cap reached during rollback (token burned)" }; }
+      // A successful reserve proved identity/context; probe failures
+      // from before it must not burn the re-issued token.
+      r.token.failedReserves = 0;
       // Re-issue under a fresh id so a leaked old id stays dead.
       const id = randomBytes(16).toString("hex");
       this.pending.set(id, r.token);

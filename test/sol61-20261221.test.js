@@ -50,7 +50,7 @@ test("sol61-4: explicit zero approval config honored, not widened to defaults", 
   const z = new ApprovalStore({ maxPending: 0, reserveTtlMs: 0 });
   assert.equal(z.maxPending, 0);
   assert.equal(z.reserveTtlMs, 0);
-  assert.throws(() => z.request({ type: "purchase", amountUsd: 1 }), /too many pending/);
+  assert.equal(z.request({ type: "purchase", amountUsd: 1 }).ok, false); // round36: quota refusal is {ok:false}
   const d = new ApprovalStore();
   assert.equal(d.maxPending, 10_000);
   assert.equal(d.reserveTtlMs, 60_000);

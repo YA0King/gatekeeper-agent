@@ -10,7 +10,7 @@ test("r21: query recipient codes, verb compounds, collection subresources", () =
   assert.equal(d({ type: "fetch", url: "https://api.example.com/v1/orders/123/items" }).decision, "allow");
   assert.equal(d({ type: "fetch", url: "https://example.com/x?action=cancelOrder" }).decision, "require_approval");
   assert.equal(d({ type: "search", query: "x", params: { type: "freeze_card" } }).decision, "require_approval");
-  assert.equal(d({ type: "fetch", url: "https://example.com/x", headers: { Origin: "https://news.site" } }).decision, "allow");
+  assert.equal(d({ type: "fetch", url: "https://example.com/x", headers: { Origin: "https://news.site" } }).decision, "require_approval"); // round37: foreign Origin header holds
 });
 
 test("r21: layered encoding and query fragments", () => {

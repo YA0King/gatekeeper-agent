@@ -128,7 +128,7 @@ test("hunt3: approval flood prune is not quadratic", () => {
   const t0 = Date.now();
   for (let i = 0; i < 10_000; i++) s.request({ type: "purchase", params: { i } });
   assert.ok(Date.now() - t0 < 3000, `10k requests took ${Date.now() - t0}ms (was ~5.8s)`);
-  assert.throws(() => s.request({ type: "purchase" }), /too many pending/);
+  assert.equal(s.request({ type: "purchase" }).ok, false); // round36: quota refusal is {ok:false}
 });
 
 test("hunt3: oversized input held fast; redact/scan bounded", () => {

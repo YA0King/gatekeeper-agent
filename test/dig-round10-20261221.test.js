@@ -79,7 +79,7 @@ test("r10-5: approval DAG budget, clock validation, quota reentrancy", () => {
     if (!inner) { inner = "x"; try { reentrant.request({ type: "list" }); } catch {} }
     return Date.now();
   } });
-  assert.throws(() => reentrant.request({ type: "list" }), /too many/);
+  assert.match(reentrant.request({ type: "list" }).why, /too many/); // round36: quota refusal is {ok:false}
   assert.ok(reentrant.size <= 1);
 });
 

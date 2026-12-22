@@ -1,10 +1,10 @@
 # Gatekeeper — a permission gate & audit log for AI agents
 
 <!-- Badges: enable after CI setup
-[![tests](https://img.shields.io/badge/tests-269%20passing-brightgreen)](#run-it)
+[![tests](https://img.shields.io/badge/tests-513%20passing-brightgreen)](#run-it)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 -->
-![tests: 269 passing](https://img.shields.io/badge/tests-269%20passing-brightgreen)
+![tests: 513 passing](https://img.shields.io/badge/tests-513%20passing-brightgreen)
 ![license: MIT](https://img.shields.io/badge/license-MIT-blue)
 ![node: >=18](https://img.shields.io/badge/node-%3E%3D18-brightgreen)
 
@@ -120,7 +120,7 @@ the real gate is the Node library/CLI above).
   wrong-agent attempt does not (no griefing a victim's approval).
   Approvals can also bind a context digest (`request(action, did, ctx)` —
   policy version/session/purpose; reserve must present the identical
-  context), and self-approval (same identity, alias-normalized) is refused. The ApprovalStore must live in the human/UI process — code that can call approve() directly is the approver, by construction.
+  context), and self-approval (same identity, alias-normalized) is refused. Quota refusal (global / per-agent / unestablished-cohort caps) returns `{ok:false, why}` from `request()` instead of throwing, so a flood cannot crash the gate loop. The ApprovalStore must live in the human/UI process — code that can call approve() directly is the approver, by construction.
 - **Redaction** — secrets, private keys, emails, card-like numbers and phone
   numbers are stripped before anything is logged, returned or shown —
   including exception paths, circular/BigInt payloads, throwing getters
@@ -228,7 +228,7 @@ the real gate is the Node library/CLI above).
 
 ```bash
 npm install
-npm test                 # 269 tests: fail-closed, red-team bypass constructions, redaction corpus, chain/HMAC/anchor attacks,
+npm test                 # 513 tests: fail-closed, red-team bypass constructions, redaction corpus, chain/HMAC/anchor attacks,
                          # approval binding + two-phase + clock skew, policy merge + shadow mode,
                          # BIP39 mnemonic detection, velocity caps, CLI stdin/JSON/exit codes,
                          # seeded property tests (2,000 random actions) and chaos inputs
@@ -286,7 +286,12 @@ starts with zero credits and cannot pay for org/agent creation.
    idempotent and is metered in credits); set them in the environment on
    later runs so nothing is re-created. Fund the agent from your balance
    before contract calls. `authenticateOnly()` is exported for step 2
-   from code.
+   from code. All three auth paths (`authenticateOnly()`,
+   `bindIdentity({timeoutMs})`, `authenticateViaEmailOtp({timeoutMs})`)
+   are time-bounded (default 15s, env `GATEKEEPER_AUTH_TIMEOUT_MS`,
+   max 300s; pass a larger `timeoutMs` when a human types the OTP).
+   A `bindIdentity` timeout does not cancel SDK calls already in
+   flight — reconcile `ORG_DID`/`AGENT_DID` before retrying.
 
 ## Why this fits Build+Scale
 
@@ -333,6 +338,13 @@ agent may do at all, and proves afterwards what it did.
 - Cloud/control-plane paths (object-store hosts, `/admin`, K8s
   secrets/serviceaccount token, instance-metadata paths) are held even
   on allowlisted hosts.
+- Scan/redact run under a 5s sync budget: a payload whose scan
+  legitimately exceeds it is held / over-redacted (fail-closed),
+  never auto-allowed or leaked. Plain/base64 Vigenere detection
+  covers long anchors (github_pat_/password=/Bearer/AGE) with
+  keylen <= anchor-2 (weak password=/Bearer anchors also need
+  >=2 key-repeat pairs, else spaceless code manufactures a label);
+  longer keys and short anchors (AKIA) remain a boundary.
 
 ## FAQ
 

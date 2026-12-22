@@ -1,5 +1,932 @@
 # Changelog
 
+## Unreleased — dig loop round 39 (tenant parents + regional patterns, path tenants, amount undercount, sensitive CLI paths, dataClasses camelCase FP, fragment default protection, allowlist laundering)
+- Tenant parents refused at evaluate + merge + AllowlistStore:
+  sharepoint.com, sourceforge.net, stackblitz.io, stytch.com,
+  workos.com, magic.link, privy.io, dynamic.xyz, walletconnect.com,
+  rainbow.me, pooler.supabase.com, windows.net, core.windows.net,
+  ccSLDs net.nz/org.sg/net.sg/asn.au/id.au/ac.nz/govt.nz/k12.tx.us/
+  cc.ca.us; regional patterns s3(-website).<region>.amazonaws.com,
+  <region>.amazonaws.com, <region>.firebasedatabase.app,
+  <region>.aws.neon.tech, [ingest.]<geo>.sentry.io. Exact tenant
+  hosts still approve.
+- Path tenants: approving a service host no longer approves every
+  path-style bucket (s3.amazonaws.com/<bucket>,
+  storage.googleapis.com/<bucket> hold; virtual-hosted exact bucket
+  hosts remain reads) or every user-content tenant
+  (sites.google.com/view/<site>, gist/raw.githubusercontent.com/
+  <user>, huggingface.co/<user>, observablehq.com/@<user>,
+  kaggle.com/<user>, dev.to/<user>, hashnode.com/@<user>).
+  github.com/<owner>/<repo> stays a public-code read.
+- Spend: unitAmount/unitCharge/unitFee/perUnitAmount/amountEach/
+  costPerUnit/feePerUnit/ratePerUnit/amountPerUnit/chargePerUnit/
+  fare/roomRate multiply by count; stocks/bonds/hectares/
+  kilometers/kilograms/tons/ounces/grams are quantity multipliers;
+  coinsurance/outOfPocket count as spend.
+- Sensitive paths: relative .m2/settings.xml + gradle.properties,
+  cloud/PaaS CLI credential stores (doctl/linode/vultr/hcloud/
+  scaleway/oci/aliyun/tencent/volcengine/huaweicloud/openstack/
+  rclone/borg/duplicacy/kopia/attic/passage, glab/tea/fly/netlify/
+  render/railway/supabase/firebase/heroku/cloudflare/wrangler,
+  ArgoCD/Rancher/k9s/Lens), .dev.vars, VS Code globalStorage state
+  DB, .direnv records. Docs/source/settings forms stay allow.
+- dataClasses camelCase: publicData/generalData/weatherData and the
+  benign *Data family tokenize benign; identityData/healthRecord/
+  publicIdentity still hold.
+- Fragment policy: mergePolicies(frag, {}) treats {} as the DEFAULT
+  constraint (maxAuto/maxPayload/allowedFields no longer stay
+  loosened); AllowlistStore.policy(partialBase) merges through
+  mergePolicies so deny/approval/dataClasses defaults are restored
+  (health data no longer allows under a partial base).
+- Allowlist laundering: percent-encoded / invisible-format /
+  fullwidth entries (%65vil.com, evil%2ecom, exam\u200bple.com,
+  fullwidth/ideographic-dot spellings) are refused at merge, store
+  and evaluate instead of decoding to a hidden host; snapshot
+  negative versions and extra keys are rejected; an intersection
+  subset is no longer re-signed under the input snapshot version.
+- Probe follow-up (hunters B/C): more tenant parents (dynamics/
+  azurecr/visualstudio/compute+elb.amazonaws/awsapprunner/cleverapps/
+  netlify/cloudflareaccess/imgix + regional auth0/digitalocean/
+  aliyun-oss/backblaze/oracle/blogspot/byethost patterns), www path
+  tenants (notion/codepen/typeform/medium, hf.co, drive/docs/groups/
+  colab, gitlab/bitbucket, replit/calendly/airtable/trello/figma/
+  dropbox/cloudinary/imagekit, telegram bot file); amount: *Currency/
+  *Ccy siblings, rmb/cnh/ntd + more fiat/crypto/small-unit codes,
+  perRoom/licenseRate-style unit bases, qty2/totalSeats/x/multiple
+  quantity keys, quantity strings (100_000/100k/100 thousand/%/[/]),
+  map-form payouts, salesTax/serviceFee/commission/interest percent
+  add-ons, securityDeposit/dues/remit-style nouns; sensitive paths:
+  .pnpmrc/.bunfig/.Renviron/nuget/bundle/cargo, camelCase credential
+  filenames (masterKey/refreshToken/...), .gpg/.sec/.kwl/.psk/
+  .nmconnection, Signal/Telegram/Discord/Jupyter/VCS/FTP stores,
+  app config files; FP: docs segments (documentation/guide/manual/
+  help/wiki/examples/fixtures), mdx/rst/adoc, placeholder infix
+  (.example./.dist/.defaults/.schema), public certs (pubkey/ca-bundle/
+  server-cert), source ext table unified (rb/php/c/cpp/h/cs/swift/...);
+  dataClasses: attributes/flags objects, camelCase field names
+  (healthData), contains/has/is flags, sensitivity-label containers,
+  benign-only approvalDataClasses is MALFORMED_POLICY.
+- Tests 505 -> 513 (test/dig-round39-20261221.test.js, 8 tests).
+  Round-35 path-style bucket expectation updated to hold.
+  Not pushed to GitHub.
+
+## Unreleased — dig loop round 38 (56 tenant parents, digit-suffix amounts, cases quantity, bare arrays, credential/device paths, TEST-NET proxy FP; oversized-string snapshot cap + streaming digest, gate total deadline, commitSpend buckets, audit lock-outside verify, approval quota precheck, egress extrapolation, CLI batch parse bound, Z85/Morse/emoji/leet encodings)
+- Tenant parents refused at evaluate + merge + AllowlistStore (56):
+  auth (ck.page, kinde.com, authkit.app, propelauth.com,
+  frontegg.com), free-host/DDNS (mypinata.cloud, 42web.io,
+  great-site.net, is-great.net, x10.mx, helioho.st, atwebpages.com,
+  unaux.com, is-a.dev, cluster.ws, wip.la, dedyn.io, dynv6.net,
+  ipv64.net, nsupdate.info), sandbox/preview (app.github.dev,
+  e2b.dev, webcontainer.io, vusercontent.net), marketing/site
+  builders (list-manage.com, createsend.com, activecampaign.com,
+  zohosites.com, zohodesk.com, infusionsoft.com, dudamobile.com,
+  webador.com, simplesite.com, jsbin.com,
+  observableusercontent.com, figma.site, bitrix24.com/.site),
+  ERP/forum/blog (odoo.com, frappe.cloud, erpnext.com,
+  discourse.group, proboards.com, freeforums.net, forumotion.com,
+  vanillaforums.com, smfnew.com, zetaboards.com, blogspot.co.uk/
+  .de/.fr), meeting/billing (zoom.us, webex.com, whereby.com,
+  freshbooks.com, paymoapp.com). Exact tenant hosts still approve.
+- Spend: 22 digit-suffix amount keys (payableNow2/payNow2/
+  minimumSpend2/pocketMoney2/suretyBond2/loanPrincipal2/
+  taxPayable2/adSpend2/prizeMoney2 et al — the digit-stem fast path
+  now admits payable/bond/principal/spend/money/now/today stems, and
+  *spend/*money suffixes are amounts); 12 quantity multipliers
+  (cases/crates/pallets/bottles/cans/bags/rolls/dozens/barrels/
+  sacks/jars/tubes); 24 bare numeric arrays (lines/entries/records/
+  rows/subscriptions/licenses/users/members/guests/passengers/
+  attendees/participants/students/children/adults/leases +
+  digit-suffixed bookings2/items2/orders2/tickets2/seats2/rooms2/
+  nights2/products2). seedValue2 stays non-spend, budget2 stays a
+  per-action filter (velocity still counts it).
+- Sensitive paths: .vault_pass, admin.conf/cluster-admin.conf,
+  mfa/passkeys/webauthn stores, /dev/mem|kmem|port|stdin|stdout|
+  stderr|fd/<n>, 1Password settings, keepassxc.ini, .hg/hgrc,
+  .svn/entries, sshd_config, /proc/<pid>/status (relative forms
+  included). Docs/source forms (docs/mfa-guide.md,
+  src/auth/webauthn.ts, admin.conf.example, /dev/null) allow.
+- FP: TEST-NET documentation IPs (192.0.2.0/24, 198.51.100.0/24,
+  203.0.113.0/24) in client-IP proxy headers (X-Forwarded-For,
+  X-Real-IP, CF-Connecting-IP, Forwarded for=) are example
+  metadata, not SSRF targets; private client IPs, target-ish
+  headers (X-Upstream) and TEST-NET fetch targets still hold.
+- Perf/DoS: strings past 262144 chars snapshot to a length +
+  streaming-hash marker (64K utf16le slices; distinct oversized
+  strings keep distinct digests, evaluate holds OVERSIZED_STRING,
+  ApprovalStore refuses to bind); snapshotDigest/canonical encode
+  big strings as bounded streaming-hash tokens. One ALS-scoped gate
+  deadline (5s) spans evaluate + audit append + final redact
+  (concurrent gates isolated, nesting keeps the earlier deadline;
+  exported withScanDeadline/SCAN_BUDGET_MS/MAX_SNAPSHOT_STRING).
+  commitSpend merges into per-minute buckets past 4096 live entries
+  like recordSpend (total exact, expiry overcounts <60s). Audit
+  size-change reload+verify runs outside the lock (stamp-held adopt
+  inside; moved stamp falls back to in-lock reload; tamper still
+  refused). ApprovalStore quota precheck refuses a full store
+  before snapshot/digest (getters not run; post-digest recheck
+  still binds recursive requests). Egress node-overflow
+  extrapolates past the cap so EGRESS_TOO_LARGE fires. CLI --stdin
+  parses only cap+1001 lines; the counted-only tail is suppressed
+  unparsed (boundary: malformed JSON there no longer fails the
+  batch; within the parsed window it still exit-2s pre-gating).
+- Encoding probe (new families): Z85, Morse (source-filter
+  exemption), emoji byte-offset (U+1F600+byte) and leet carriers
+  are caught in scan + redact; SOS/emoji-chat/order-id FP clean.
+- Tests 492 -> 505 (test/dig-round38-20261221.test.js, 13 tests).
+
+## Unreleased — dig loop round 37 (allowlist ancestor/regional layers + tenant parents, amount/quantity/bare-array keys, credential filenames, URL/fragment verbs, search PII, fetch headers + egress bytes, *Value/budget FP; crowded-scan prescreen, DID caps, audit single-verify, price/ORCID FP, recordSpend buckets)
+- Allowlist: hostApproved breaks at a tenant-parent suffix, so an
+  ancestor entry (accounts.dev over clerk.accounts.dev, azure.net
+  over vault.azure.net) or regional layer (eu.pythonanywhere.com,
+  us-central1.firebasedatabase.app, ingest.sentry.io,
+  aws.neon.tech, cloud.qdrant.io, supabase.in et al, 20) cannot
+  approve across tenants; 30 more tenant parents (circle.so, mn.co,
+  editorx.io, hashnode.dev, mintlify.app, square.site, artstation.com,
+  teamwork.com, oraclecloud.com, psdb.cloud et al) refused at
+  evaluate + merge + AllowlistStore. Exact tenant hosts still approve.
+- Spend: 31 amount keys (payableNow/dueNow/payToday, honorarium,
+  retainer, brokerage, bail/bond family, admission, bursary, wager,
+  ante, buyIn, prize, jackpot, cashback, loanPrincipal, minimumSpend,
+  pocketMoney...), 25 quantity multipliers (shares/contracts/lots/
+  visits/trips/flights/meals/servings/portions/gallons/kilos/meters/
+  acres/tokens/points, position/lot/contract sizes, share/crypto/
+  coin/point/credit amounts), bare numeric arrays (items/orderItems/
+  cartItems/products/goods/services/purchases/orders/bookings/
+  tickets/seats/rooms/nights) count as amounts.
+- Sensitive paths: geth keystore files (UTC--<ts>--<addr>) and any
+  keystore/ directory, solana/id.json, ledger-seed, seedphrase,
+  authenticator, keypair.*, identity.json, *-key.json (validator/
+  node/account/root/admin/service/deploy-key). Public halves,
+  docs, keyboard/monkey still allow.
+- URL verbs: /api/items/123/<verb> terminal segment (duplicate,
+  deny, apply, checkin, reorder, dispatch, collect, save, watch,
+  pull, commit, report, react, pin/unpin, unsave, unstar, unwatch,
+  post) and 32 fragment-route verbs hold; bare /report,
+  /commit/<sha>, /pin/<id> and docs/blog guides still allow.
+- Search PII: queries seeking a person's date of birth, home
+  address, passport number or live GPS hold as PERSONAL_DATA even
+  when identity/location classes are dropped; topic searches
+  (DOB calculator, passport renewal, address change form, landmark
+  coordinates) allow.
+- Fetch headers: Content-Type/Content-Length/Transfer-Encoding/
+  Expect declare a body/smuggling surface and hold; absolute
+  Origin/Referer names a foreign site and holds unless that host is
+  itself allowlisted (relative Referer, Origin:null allow — foreign
+  Origin was allow in round 21, contract changed). Egress caps now
+  count UTF-8 bytes (values, key names, headers, URL, query/text),
+  not UTF-16 chars.
+- FP: seed/hash/index/sort *Value and budget/priceBudget caps are
+  not per-action spend (velocity accounting still counts budget).
+  Price lists (decimal strings) exit field joins and checksum-valid
+  ORCID iDs are exempt, so neither manufactures a card/phone;
+  Luhn-valid cards still hold/redact.
+- Perf/DoS: crowded pure-token fields (>=16 alnum 32-128) enter the
+  decode closure only with an anchor or plausible deterministic
+  decode head — benign 32x64 scans clean in ~1.8s cold instead of
+  blowing the 5s budget fail-closed (boundary: searched-transform
+  layer over an encoded secret inside such a crowd is not
+  closure-searched; plain/b64 secrets in the crowd still caught).
+  ApprovalStore agentDid capped at 512 chars, approver sliced
+  before normalization, audit agentDid sliced before regex. Audit
+  touch-append verifies the on-disk chain once (ctor verdict
+  reused, pre-verified before the lock; same-size tamper still
+  refused). recordSpend merges into per-minute buckets past 4096
+  live entries (total exact, expiry overcounts <60s) and insertion
+  is binary-search.
+- Tests 480 -> 492 (test/dig-round37-20261221.test.js, 12 tests).
+  Round-36 AllowlistStore.add invalid assertion fixed to the real
+  constructor/publish entry points.
+
+## Unreleased — dig loop round 36 (DDNS/builder tenant parents, keys.json/*_key + public-cert FP, language/*Body code carriers, nested/app schemes, fetch plain-text body, name identity, schemeless webhooks, type-enum join FP, plain/b64 long-anchor Vigenere, scan time budget, approval quota {ok:false}, bindIdentity/OTP timeout)
+- Tenant parents refused at evaluate + merge + AllowlistStore: DDNS
+  providers (No-IP/Dynu/DynDNS family, duckdns.com, synology.me,
+  myfritz.net, qnapcloud.com, asuscomm.com, tplinkdns.com,
+  route53.amazonaws.com et al) and site/helpdesk/app-builder parents
+  (clickhouse.cloud, pockethost.io, prisma.io, gorgias.com,
+  chatwoot.com, durable.co, zenfolio.com, tilda.cc, cloudflare.com,
+  namecheap.com, netgear.com et al). Exact tenant hosts still approve.
+- keys.json/key.json and the *_key family (deploy_key, rsa_key,
+  root_key, ca_key, host_key) are sensitive paths; public
+  certificates (public_key.pem/cert.pem/fullchain.pem et al) and
+  seed.csv/seeds.tsv tables read allow, seed.json still holds.
+- Code carriers: language-name keys (python/javascript/ruby/.../
+  assembly), binary/executable/program, and the *Body family
+  (functionBody/methodBody/...) hold when the value is code-shaped;
+  topic tags (python:"tutorial") allow. Nested/app schemes
+  (jar:/filesystem:/ms-word:/onenote:/blob:/view-source:/chrome:/
+  ssh:/ftp:) hold. A network action carrying plain-text
+  content/message/envelope/packet/... carries a request body
+  (fields:"id,name" selection lists and summarize prose allow).
+  `name` is a second tool identity: an identifier-shaped unknown
+  name beside a read type holds (TOOL_MISMATCH); prose names pass.
+- Schemeless Slack/Discord webhook URLs are secrets, including
+  base64/hex layers decoding to them. Type-enum values
+  ({type:"search_web", query:"XKCD..."}) exit field joins, so an
+  order/tracking id no longer manufactures a secret anchor.
+- Plain/base64 Vigenere/Beaufort/variant (position/letter advance)
+  over long anchors (github_pat_/password=/Bearer /AGE-SECRET-KEY-1),
+  keylen <= anchor-2, decoded body must verify as a diverse secret.
+  Residues the anchor never touches with a letter (digit in the b64
+  anchor form, e.g. github_pat_/password= b64 at k=6..8) are branched
+  (<=2 slots) instead of skipping the form. glpat- Caesar caught.
+  Boundary: keylen > anchor-2 (Bearer k>=7, plain password= k=8),
+  weak anchors with <2 repeat pairs (plain Bearer k=5, plain
+  password= k=7; spaceless code manufactures a label there), and
+  short anchors stay underdetermined.
+- Sync scan time budget (5s; 2.5s held a cold-cache benign 32x64 crowd, round34 contract): scan/redact past the budget fail
+  closed (held / over-redacted), never clean or leaked; nested scans
+  share the outermost deadline. Benign crowds (uuid x256) stay clean
+  and fast.
+- ApprovalStore quota refusal (global / per-agent / cohort caps)
+  returns {ok:false, why} from request() instead of throwing.
+- bindIdentity({env, timeoutMs}) and
+  authenticateViaEmailOtp({timeoutMs}) are time-bounded like
+  authenticateOnly (default 15s, env GATEKEEPER_AUTH_TIMEOUT_MS,
+  max 300s, validated, unknown options throw). Timeout does not
+  cancel in-flight SDK creation calls; reconcile ORG_DID/AGENT_DID
+  before retrying bindIdentity.
+- Tests 466 -> 480 (test/dig-round36-20261221.test.js, 14 tests).
+
+## Unreleased — dig loop round 35 (tenant parents + ccSLD wildcards, dotted-bucket exact-only, merge intersection relax, command keys, amount clusters/scale, weak-anchor/Luhn FP, key-name/hash/numeric-shard redaction)
+- Tenant parents refused at evaluate + merge + AllowlistStore:
+  canva.site, my.canva.site, gamma.site, teachable.com,
+  thinkific.com, mykajabi.com, podia.com, bigcartel.com, tilda.ws,
+  activehosted.com, formsite.com, 123formbuilder.com,
+  alwaysdata.net, com.tz, base44.app, manus.space, deta.space,
+  posit.cloud, mybinder.org, buttondown.email, lovable.dev, plus
+  PSL ccSLDs com.bn/com.et/com.fj/com.kh and the PSL wildcards
+  *.mm/*.np/*.pg (any second-level name is a public suffix there).
+  Exact tenant hosts still approve.
+- Dotted bucket names are exact-only: approving
+  bucket.s3.amazonaws.com no longer approves
+  sub.bucket.s3.amazonaws.com (same for storage/blob/r2 parents).
+  An exact-approved bucket object URL with a benign object name is
+  a read again (keys.json/.env/backup.sql objects still hold).
+- mergePolicies: a tenant/service parent on one side now intersects
+  down to the other side's exact tenant (github.io x foo.github.io
+  -> foo.github.io); a parent surviving the intersection still
+  throws, an empty intersection is null. Malformed allowedHosts
+  (bare string, number, [42]) throws instead of silently nulling.
+- Nested command keys hold: bash/powershell/sh/zsh/fish/eval/
+  query_sql/querySql/sqlQuery/graphql/mutation/functionCode/
+  lambdaCode/bytecode/wasm/terminal/console/repl/interpreter/
+  runtimeCode/userCode/customCode/inlineCode/snippet/macro/
+  formula/expressionCode (ambiguous carriers terminal/console/
+  snippet/macro/formula/graphql judge value shape: terminal:"T1",
+  read GraphQL and SELECT stay allow).
+- Amounts: val/spending/expenditure/outlay/spent/consideration/
+  ticket/order/worth/proceeds/asset, the *Value and *Payable
+  clusters, bare items/lineItems/transactions/orders arrays, and
+  scale/scaleFactor multipliers count toward spend and velocity.
+- shadow, history.txt, keychain.db are sensitive paths;
+  isPersonal is personal data.
+- FP: date-range URLs no longer manufacture a Luhn card, hotel
+  sentences and nginx-reverse-proxy.md no longer manufacture a
+  weak ak- token (short-anchor + low-class non-hex body under
+  searched transforms is not evidence), calculate accepts
+  single-letter variables and one equation (P*(1+r)^n, F=m*a).
+- Redact: a sensitive key NAME carrying the secret
+  (password_sk-..., token_<hex>) redacts the key; hash-class keys
+  (hash/prevHash/digests/head/headMac/checksum, either hex case)
+  whose decode is an encoded secret (hex(b64/caesar/rev/rot13
+  AKIA...)) redact, legit chain hashes stay. Numeric char-code
+  shards across fields (2-7 per array), bool-bit shards (<=40 per
+  array) and numeric-object values now scan, hold and redact as a
+  reassembled carrier; audit reasons sharded across strings never
+  reach disk.
+- Tests 450 -> 466 (dig-round35, 16 tests).
+
+## Unreleased — dig loop round 34 (prefix-strip inversion, period spend, tenant suffixes, glued/rotN encodings, crowded FP/perf, approval cohort, auth timeout)
+- Policy A: type prefix stripping inverted — only known benign
+  namespaces (mcp/github/filesystem/tool/...) strip; an unknown
+  prefix makes the whole type unknown (nuke_list/cvv_list/
+  delete_account_list hold, merge allowActions cannot wash them).
+  URL strong dispatch keys (op/action/do/verb/...) with an unknown
+  value hold (op=drain, do=brick, action=detonate; GraphQL
+  operationName CamelCase names stay identifiers), and an unknown
+  singular /api/<seg> or /vN/<seg> segment holds (api/nuke) while
+  known resources/plurals/docs stay allow. Bare /console and
+  /management hold, documentation subpaths allow; /report?year=
+  and collection price filters (items?price=50) no longer FP,
+  recipient/checkout price still counts.
+- Spend: period-unit conversion (monthly x years, weekly x months,
+  daily/hourly/quarterly/annual, amount+per/frequency/billingPeriod,
+  rent/salary default monthly with duration; max across calendar
+  scales, never undercounts). subscription/plan/membership are
+  amounts only with a period/duration sibling (default monthly).
+  Qty compound keys (qtyCount/numItems/unitsCount/cartons/dozen/
+  instances/...) and qty values (Chinese/fullwidth/Arabic-Indic
+  numerals, +3, 3e0, 0x3, roman III, "3 dozen"=36 units) multiply.
+  tax/fee/vat/gst rate/percent surcharges add on the base amount;
+  discounts never offset. Numeric frequency stays a count.
+- Tenant public suffixes refused at evaluate + merge +
+  AllowlistStore: itch.io, rpubs.com, repl.it, now.sh, zeit.co,
+  up.railway.app, bearblog.dev, mataroa.blog, write.as, tiiny.site,
+  dreamwidth.org, ccSLDs (co.il/com.my/com.ph/com.vn/co.th/com.eg/
+  co.ke/com.gh/co.tz/com.by/com.hr/com.ro/com.bg),
+  cognitiveservices/openai.azure.com, rds.amazonaws.com,
+  firebasestorage.googleapis.com; concrete tenant hosts approve.
+  Password-manager exports (1password/bitwarden/lastpass-export),
+  ~/.oci/config, vault.yml, private.json, database.sqlite are
+  sensitive paths. mergePolicies throws on empty approvalDataClass.
+- Scan/redact B: Caesar(b64) glued prefix 1-17 at every shift,
+  plain b64 glued short secrets (AKIA/hf_), affine b64 glued
+  AKIA/hf_ (encoded-layer verification only), affine(b64(b64)),
+  rot47 and general rotN94 over b64/hex/b32 layers (anchored
+  decode required; rot47 card/email still caught), backtick
+  quote-concat, per-char interleave (alnum/-/_ filler, block1 and
+  block2). Crowded-field FP/perf: UUID-shaped fields leave the
+  decode closure and phone/SSN patterns need non-alnum flanks
+  (UUID segments are not phones); short label anchors (otp) and
+  weak MII/digit shapes inside derived tokens no longer accept;
+  cs_/ck_ fixed hex form; loose boundary-stripped matching needs
+  a flank inside a field (AKID substring in a 32k token) while
+  split-field joins and embedded AWS40 windows still catch;
+  Caesar glued-suffix and rotN suffix searches are anchor-gated;
+  digit-free lowercase tokens are not base32 layers. Cold:
+  uuid256 scan ~26ms/redact ~22ms clean (was FP + ~1.5s redact),
+  jwt-like16 redact ~35ms clean (was ~13.7s cliff), big 32768
+  token scan/eval/redact ~0.5s allow/clean (was 13.4s gate hold),
+  alnum/lower 32x64 clean in ~2.9-3.7s (was FP hold).
+- Runtime: ApprovalStore rotating-DID/null-agent flood shares an
+  unestablished cohort cap reserving ~20% of a large maxPending
+  for established agents (approved/committed before); small caps
+  and no-established-agent capacity keep legacy behaviour.
+  authenticateOnly is bounded by timeoutMs (default 15s, env
+  GATEKEEPER_AUTH_TIMEOUT_MS, validated 0..300000); timeout throws
+  and the CLI degrades to offline/unauthenticated as before.
+- Tests 433 -> 450 (test/dig-round34-20261221.test.js, 17 tests).
+  Boundaries: host/method spelling normalization (EXAMPLE.COM,
+  trailing dot, HEAD, " GET") and id_rsa.pub stay allow by
+  contract; a first-seen legitimate DID during a flood is
+  indistinguishable from rotation (reserve protects established
+  agents only); unnamed tenant parents; crowded searched-transform
+  carriers behind many random fields remain budget-bounded.
+  Full suite: 450/450 serial in ~614s. Not pushed to GitHub.
+
+## Unreleased — dig loop round 33 (verb/resource prefix wash, amount-array value, tenant parents, merge bogus class, true-random prescreen)
+- Policy A: dangerous-verb type prefixes (66: execute/publish/
+  deploy/overwrite/.../abort, incl. singularized stems bypas/haras/
+  ddo/killproces) and multiword prefixes (take_over/shut_down/
+  turn_off/power_off/set_up/empty_trash/clear_cache/force_quit/
+  screen_capture/web_scrape/port_scan) no longer wash into allow
+  suffixes (list/search/calculate/summarize/translate/read_file);
+  sensitive-resource prefixes (118: clipboard/keychain/vault/
+  genome/.../source_code/model_weights/recovery_code/cookie/jwt/
+  bearer) likewise. Amount arrays of {value} objects count toward
+  the spend limit in evaluate (amount/total/price [{value:60}x2]
+  holds; bare params [{value}] stays a filter). Tenant parents (42:
+  pythonanywhere/csb/lovable/bolt.host/v0/containerapps/
+  azurecontainer/b-cdn/fastly/akamaized/cdn77/keycdn/stackpathdns/
+  jimdosite/webnode/strikingly/mystrikingly/godaddysites/
+  hostingersite/byethost/helpscoutdocs/mybigcommerce/myworkdayjobs/
+  recruitee/teamtailor/bamboohr/oktapreview/onelogin/
+  snowflakecomputing/databricks/super.site/typedream/cargo/
+  lovableproject/bolt.new/framer/bubble/glideapps/softr/carrd/
+  super.so/apigee) refused at evaluate + merge + AllowlistStore;
+  exact tenant still approves. mergePolicies throws on a bogus
+  approval data class instead of silently dropping it.
+- Scan/redact B: true-random (mulberry32) multi-field prescreen —
+  the old LCG benign generator hid FP/perf cliffs. Long token joins
+  enter the decode closure only on deterministic evidence (anchor/
+  label, punctuation carrier, readable b64/hex/b32 decode head,
+  Caesar anchor at head); base32 Vigenere/autokey DFS node budgets are
+  per-scan, with incremental byte pruning; interleave/shard
+  anchorish weaves capped at secret length (160). Cold: b32 20x64
+  scan false ~2.6s (was ~19s + FP hold), eval allow ~2.7s;
+  hex 16x64 ~1.6s, alnum 16x64 ~0.9s, all clean.
+  Lowercase [redacted] and spaced REDACTED REDACTED markers are
+  inert and consistent across scan/evaluate/redact (was seconds +
+  hold). Affine over base32 with glued prefix caught. Fixed-length
+  short anchors AKIA/ASIA/LTAI accepted under Caesar/affine searched
+  transforms (exact 20-char form; solver-manufactured long LTAI
+  rejected); vigHex xprv via canonical BIP32 prefix anchors.
+  Quote-concat ("sk-"+"...", 'sk-'+'...') and QP soft-break (=\n)
+  carriers caught. Char-code +2/^2/^0x20, octal string arrays and
+  7-bit bit arrays consistent across scan/evaluate/redact.
+  approver/agentDid redact only the stored-slice window (512 chars
+  covering the 200/256 stored chars): 64k identity ~6.5s -> sub-
+  second, boundary-crossing secrets still scrubbed.
+- Tests 421 -> 433 (test/dig-round33-20261221.test.js, 12 tests).
+  Boundaries: unnamed tenant parents; prose/filter amounts;
+  long split vigHex/XOR joins without readable decode head; all-
+  letter anchor + two-class long searched body; non-canonical xprv
+  vigHex; plain/base64 Vigenere and glued-prefix forms outside the
+  affine-b32 fix. Full suite: 433/433 serial in ~331s.
+  Not pushed to GitHub.
+
+## Unreleased — dig loop round 32 (execution flags, encoded carriers, tenant parents, base32 glued/affine/autokey, interleave crowding, perf cliffs)
+- Policy A: execution flags break exempt subtrees — isProduction/
+  prod/realRun/actualRun/commitChanges/executeChanges/
+  applyImmediately/runImmediately/confirmed/forceExecute/
+  bypassDryRun/skipPreview/noDryRun/notPreview/wet/mutating/write/
+  writable/persistChanges/saveChanges/finalize/deleteConfirmed,
+  dryRun:null, env:prd, deployTarget/release:production,
+  channel:stable; container strings/arrays (options/meta/config/
+  settings/context/env/runtime/execution/control/directives/hints)
+  carrying commit; new flags in headers and URL query. Encoded
+  carriers: gzipHex/deflateHex, PHP serialize, export TYPE=,
+  Mongo $where, Redis DEL-family, markdown-fenced JSON, fragment
+  JSON, quoted CSV, CSV header+row, type[]=, DELETE /users,
+  delete:users, delete(users), users.delete; carrier keys
+  description/metadata/kwargs/parameters/toolInput/actionInput/
+  message/prompt (nested too) and header X-Input. Dispatch keys
+  actionRequested/operationRequested/actionWord/opName/
+  instruction/directive/executor/worker/processor/runner/stage/
+  phase Type, digit-suffixed dispatch keys (action2...cmd2),
+  headers X-Instruction/X-Op; verbs subscribe_plan/subscribePlan
+  and composite digit suffixes (push_notification2...). Amounts:
+  wages/rentals/lease/freight/postage/levy/excise/damages/
+  balanceDue2, multipliers hoursWorked/payPeriods/lessons/classes/
+  shifts/daysWorked/weeksWorked/terms/leaseTerm, micro/nanodollars,
+  digit-suffixed salary2/rent2/balance2/payment2/value2/wages2.
+  Sensitive type prefixes: 62-resource probe table (passport/ssn/
+  diagnosis/biometric/location/inbox/users/customers/taxes...) plus
+  multiword user_data/personal_data/api_keys/browsing_history/
+  payment_history/message_history/photo_library/calendar_events/
+  invoice_list/customer_data/employee_records/database_records/
+  access_logs. Data-class field keys: full probe table (identity/
+  health/financial/location/biometric/credentials fields) plus
+  digit suffixes health2/ssn2/email2/phone2/medical2/financial2/
+  identity2/location2/biometric2/credentials2/passport2/
+  diagnosis2/salary3/bank2/card2/wallet2/crypto2; fetch
+  credentials:"omit|include|same-origin" and LLM temperature:0.2
+  stay benign. Tenant parents: service parents (s3.amazonaws.com,
+  storage.googleapis.com, blob.core.windows.net,
+  r2.cloudflarestorage.com, cloudflarestorage.com, amazonaws.com,
+  on.aws, azure.com) never approve tenant subdomains, are refused
+  by AllowlistStore and by mergePolicies when they survive the
+  intersection (exact service host remains approvable in a direct
+  evaluate policy); new SaaS parents pipedrive.com/readme.io/
+  gumroad.com/lemonsqueezy.com/disqus.com/bandcamp.com/beehiiv.com/
+  sharefile.com/smugmug.com/notion.so/upstash.io/neon.tech plus
+  candidates planetscale/xata/back4app/hygraph/contentful/sanity/
+  adalo/weweb/builder/ecwid/payhip/convertkit/mailchimp/klaviyo/
+  getresponse/campaignmonitor/customer.io/helpscout/zoho/
+  intercom.io/drift/hubspot refused at evaluate/merge/store, exact
+  tenant host approves. Redirect keys continueTo/departTo/headTo/
+  leaveTo/hop/navigate/route/root/login/logout/saml/entryPoint/
+  startPage/homePage/landingPage plus digit suffixes (callback2...),
+  error/final/goTo/login/logout/oauth/sso Url with %5c values;
+  redirect-hop encoded authority (%5c, %2f%2f, /%5c, %09//, %0a//,
+  /%2f) held like //evil.com, legitimate /dashboard still allows.
+- Secret B: [REDACTED]/REDACTED-repeat fields are inert (no
+  transform expansion); base32 DFS partial-byte mask-table pruning
+  and node caps (vig/beau 120k, autokey 60k), join prescreen at
+  >64 chars, variant scan cap 32768, redact many-leaf prescreen,
+  audit reasons redacted on a 1024-char window before the 512-char
+  stored slice. Base32 glued prefixes 1-18 (x, x-, x_, data=,
+  same-case) and lowercase bodies consistent across scan/evaluate/
+  redact; affine over base32 (anchor forms ONVS etc.) and autokey
+  over base32 (vig/beau/variant, primer 3-8, offset 0-18).
+  Interleave: 6 streams + 27 benign fields, crowd32 evaluate
+  consistency, tail pad13, head pad9 (only when first stream is
+  longer), per-stream/per-shard Caesar step 3; weave anchor must
+  sit at the head (benign item-id weaves no longer manufacture
+  fc-/card anchors). Char-code forms: boolean/numeric bit arrays
+  inverted and MSB/LSB, code-1, code^1, {code:"115"} objects —
+  scan/evaluate/redact consistent. False positives: Luhn repeated-
+  digit rejection, pattern necessary-condition gates (label
+  colon/equals with optional-separator cvv/ssn exempt, AWS40
+  slash/plus, Discord dot), redact string gates, long-token exotic
+  decode caps, low-diversity buffer handling, short-anchor length
+  gates (xprv/AKIA/AIza/AKID/LTAI/eyJ), exact-periodic candidate
+  rejection, field-count-dependent XOR combo budget, base32 body
+  diversity gate (decoded hashseed prose no longer pays the DFS),
+  Caesar(hex) low-diversity body (sk-000...) deterministic-grade,
+  DC_FIELD table hoisted to module level (6000-key evaluate).
+- Cold-process performance (shared VM): redacted4 scan 16ms /
+  evaluate 67ms / redact 16ms (was seconds); 32x sk- redact 23ms
+  (was >25s); hex-shard redact 23ms (was ~2.4s); audit 50x100KB
+  reasons 34ms (was ~2.1s); benign hex 16x64 scan 739ms false,
+  50 hashseed hex scan 1207ms false; benign base32 16x64 scan
+  284ms false; benign alnum 32x64 scan 1565ms false, 512x64 scan
+  4994ms / redact 5061ms false (was ~14.6s + false positive);
+  single 65536-char token scan 3243ms / redact 3275ms false
+  (was ~6.4s each). Many-field and long-token cases remain
+  seconds-level; the named cliffs are fixed.
+- Tests 408 -> 421 (test/dig-round32-20261221.test.js, 13 tests).
+  Full suite: 421/421 serial in ~363s. Not pushed to GitHub.
+- Boundaries: exempt-subtree dangerous contents without an
+  execution flag; carrier prose keys query/text/note/subject/
+  content/memo and separator forms type|delete, type->delete,
+  type delete, newline forms; prose amount mentions and amount in
+  filter; unnamed SaaS tenant parents beyond the named/candidate
+  list; URL path/fragment verb false positives on approved hosts;
+  bare-host redirect hop evil.com/x (ambiguous relative path);
+  URL tricks example.com:0443 and example.com.; merge unknown
+  data-class; plain/base64 Vigenere, vigHex keylen>8, vig36/vig94,
+  XOR long head, glued prefix beyond implemented bounds, short-body
+  secrets, base32 DFS node caps; short all-letter affine anchors
+  at glued offsets limited to offset 0.
+
+## Unreleased — dig loop round 31 (exempt flags anywhere, encoded carriers, dispatch/amount closure, interleave crowding, prescreen perf)
+- Policy A: execution flags anywhere in the action break
+  filter/template/example/query exempt subtrees — any *Now,
+  isLive/liveMode/notDryRun/wetRun/applyChanges/persist/mutate/
+  writeMode/allowDelete truthy; dryRun/preview/simulate/test off or
+  disabled; sandbox/isSandbox/simulation/mock/readOnly/previewMode/
+  testMode/trial (and kin) false; mode live/production/real/mutate,
+  env/stage production; flags nested in options/meta/config/
+  settings, inside the exempt subtree, flags array/string/object,
+  headers X-Commit, URL query commit. Encoded carriers under
+  input/args/arguments/params decode and walk: URL-encoded JSON/qs
+  (double too), TOML/CSV/TSV/ini-section/qs-bracket/qs-dot, bare
+  verb, hex(qs), gzip/deflate-b64, SQL, shell, base32, rot13,
+  reverse, quoted-printable, HTML entities, unicode escapes, XML
+  attr/CDATA. Dispatch keys: *Kind/*Category/*Class/*Group/
+  *Family/*Mode/*Entry, executionType/execType/runType/
+  dispatchType, actionToRun/operationToRun, todo/workItem; verbs
+  alternating-case (dElEtE), glued bulk/mass/multi/force/hard/deep/
+  full/total/cascade/recursive+delete, deletes/deleted/redelete,
+  announce/give_access/override_policy/authenticate_as/turn_off/
+  mail_out/message_all/open_position/lease_now. Amounts: period
+  amounts (monthly/annual/hourly/daily/weekly/nightly/installment)
+  multiply by their period count and count alone; rent/salary x
+  months; 148-probe amount-noun table (revenue/income/expense/
+  profit/pension/scholarship/grant/benefit/investment/savings/
+  escrow/collateral/margin/equity/capital/assets/liabilities/
+  netWorth/valuation/cashFlow/accountsPayable/accountsReceivable
+  ...); quantity [3,4] multiplies as product. Sensitive type
+  prefixes survive plural/digit suffixes (secrets_list, secret1_
+  list) and extend to billing/payroll/salary/bank/card/loan/
+  mortgage/tax/hr/personnel/profile/contact/phone/email/wallet/
+  crypto. Data-class field keys: medicalHistory/medication/
+  allergy/bloodType/immunization/labResults/dateOfBirth/birthDate/
+  nationality/emergencyContact/nextOfKin/dependents/beneficiaries/
+  powerOfAttorney/will/estate/faceTemplate/dnaSequence/genome/
+  biometricTemplate/exact/precise/current/liveLocation/
+  gpsCoordinates, lat+lon/long, coordinate arrays, creditScore/
+  bankStatement/taxReturn/payStub/routingNumber/accountNumber/
+  sortCode. Tenant parent suffixes (monday.com, jotform.com,
+  sentry.io, grafana.net, turso.io, mongodb.net, algolia.net,
+  awsapps.com, aliyuncs.com, s3-website-*.amazonaws.com,
+  datadoghq.com, redis.io, elastic.co, fauna.com, appwrite.io,
+  clickup.com, coda.io, slite.com and kin, 60+) refused at
+  evaluate/merge/store; the tenant host itself still approves.
+  Redirects: %5cevil.com, query https:evil/http:evil/https:/evil/
+  file:///etc/passwd, nested jump values, onSuccess/navigateTo/
+  routeTo/exitTo/bounceTo/relayTo with bare hosts. FP: tags/labels
+  health/financial are topics, not data classes (categories/
+  dataTags still declare; round-29 test narrowed accordingly).
+- Scan B: glued prefix 17 for affine/hex/Vigenere-hex/rot47/b64,
+  autokey glued 9; Beaufort hex letter-advance, autokey hex
+  Beaufort/variant-Beaufort; base32 Vigenere/Beaufort k3/k5/k6/k8
+  position- and letter-advance (uncovered-residue DFS with
+  partial-byte charset pruning, node-capped); interleave 6 streams
+  crowded by 11 benign fields (anchor-guided subsets), 7 streams
+  of length 5, per-stream reverse/affine/different-Caesar/base64,
+  padding length-diff 9; char-code/bit forms consistent across
+  scan/evaluate/redact (hexCodes object, octal string, digit-string
+  array, bool LSB, binary string spaced/unspaced); redact scrubs
+  hash 3-shard tail residue (legit chain hashes untouched).
+- Performance: multi-field random alnum 16x64 prescreen — long
+  reassembled joins need a necessary condition (strong anchor,
+  plausible decode head, hex-carrier digit density, b32 shape,
+  punctuation carrier, Caesar strong anchor at join head);
+  b58/b62 top-bytes gate at >48 chars; Caesar shape prescreen
+  >48; anchorPresence regex alternation (5x); expandScore strong
+  anchor only, score-60 depth cap 4; mnemonic separator prescreen;
+  XOR single-byte diff map module-level. Cold 16x64: scan
+  ~2.2-2.6s -> ~0.9s, scan+evaluate+redact ~2.6-3.0s -> ~1.0-1.4s
+  (shared VM; per-entry ~<1s, three-entry total not yet <1s).
+- Tests: 390 -> 408 (18 new round-31 tests). Full suite 408/408
+  serial (`npm test`, ~301s on the shared VM). Not pushed.
+- Boundaries: plain/base64 Vigenere, Vigenere-hex keylen > 8,
+  vig36/vig94, XOR long head, glued prefix > 17, short-body
+  secret, base32 DFS node cap, balance/salary/rent counted as
+  spend by safety caliber.
+
+## Unreleased — dig loop round 30 (redirect authority, exempt flags, dispatch/amount closure, crowding/perf)
+- Policy A: protocol-relative redirect authorities are parsed as a
+  browser navigates them — `//@evil.com`, `//localhost`,
+  `//[::1]` hold in redirect params, URL query pairs and fragments.
+  Exempt subtrees (filter/template/example) lose exemption beside
+  execution flags commit/confirm/live/production/sendNow/proceed/go/
+  doIt/force/enabled/active/now/immediate, or dryRun/preview/
+  simulate/test explicitly false; spend inside then counts.
+  Dispatch: `*Action`/`*Operation` suffix keys, mutation/
+  mutationName/graphqlOperation/opType/cmdName/capability/
+  permission/scope, batch plurals (instructions/stages/phases/
+  activities/directives/signals/events/hooks/triggers/callbacks/
+  handlers/executors/runners/processors/workers/workflows/
+  pipelines/routines/procedures/functions/calls/requests), headers
+  X-Mutation/X-Op-Type/X-Cmd/X-*-Action/X-Invoke/X-Execute/X-Run,
+  URL callback/pipeline/stage/phase/activity segments and
+  endpoint/callback=delete query pairs hold. Verb roots added:
+  annihilate/vaporize/incinerate/demolish/raze/abolish/nullify/
+  broadcast/transmit/relay/alert/ping/shift.
+- Amounts: total vs components dedup fixed — total:100 with two
+  100 items is 200 (components win), one same-value component is
+  the total restated (100). salesTax and other *tax/*duty/
+  *surcharge, paymentSum/transferSum/contractValue/dealValue,
+  aggregate/cumulative/quote/estimate/bid/offer, duty/insurance/
+  warranty and majorUnits (+minorUnits) count; participants/
+  attendees/sessions/duplicates multiply; quantity "x12" and [12]
+  multiply. False positives: `/users/delete-count` allows;
+  priceHistory/previousAmount/exampleAmount/filterAmount are not
+  spend. Safety caliber kept: balance/salary/rent still count as
+  spend (round-7/27 tests), documented rather than relaxed.
+- Tenant parents no-ip.com, dyndns.org, ghost.io, medium.com,
+  convex.site, freshdesk.com, googleapis.com, shopify.com, jira.com,
+  confluence.com, render.com, deno.net, platform.sh,
+  acquia-sites.com, dreamhosters.com are refused consistently at
+  evaluate, mergePolicies and the allowlist store; the tenant host
+  itself remains approvable. Sensitive type prefixes (secret/token/
+  credential/session/health/financial/location/identity/admin/root/
+  private/internal/...) no longer strip to an allow suffix
+  (secret_list is not list). Data-class field keys hold: diagnosis,
+  lat+lng, locationData, biometricData, patientId, latitude,
+  longitude, gps, coordinates, geolocation, medicalRecord,
+  healthRecord, prescription, fingerprint, faceId, voiceprint,
+  dnaData, geneticData, creditCard, bankAccount, taxId. Encoded
+  carriers under input/args/arguments — base64 JSON, double-JSON,
+  urlencoded, nested XML — are judged like the plain object form.
+- Velocity: restamp after a concurrent prune revives spend/egress
+  totals unconditionally, so a clock rollback during a slow audit
+  can no longer double-subtract into negative totals and bust the
+  cap; stamps requeue in time order; totals clamp at zero.
+- Secret scanning B: glued prefixes (x+/prefix+/odd-length) before
+  Caesar/affine/Vigenere-hex/hex/rot47 carriers, uppercase and
+  mixed-case Vigenere hex, prose-embedded Vigenere tokens, XOR head
+  up to 16 bytes; crowding — spaced sources ranked by shape before
+  the 128 cap, interleave 6 streams + 5 benign fields via
+  same-length subset joins, hex shards among 60 benign tokens via
+  subsequence joins; object char-code tables {c0:115}, nested,
+  [{v:code}], digit-string values (scan/evaluate consistent) and
+  bool-bit arrays decode into the scan; short-body (16/17) Caesar
+  scans, holds and redacts. Redact scrubs secrets hex-split across
+  hash/prevHash leaves (legit chain hashes untouched); audit
+  agentDid/reasons redact before slicing. Extensions: base32
+  Vigenere, Beaufort and autokey Vigenere hex, per-shard Caesar
+  step-2/base-5/reverse/interspersed/shard-length-7, interleave
+  reverse-order/block-2/global-Caesar.
+- Performance: padding主体 low-diversity/periodic gates skip
+  searched transforms, exotic decodes and XOR derivation on
+  near-constant strings/buffers; XOR combo budget and periodic-head
+  prescreen; cache byte budgets (8MB) beside entry caps. Cold
+  evaluate A x512 ~3.7s -> ~0.1s, A x500+tail ~6.5s -> ~1.5s.
+- Tests: 370 -> 390 (20 new round-30 tests). Full suite 390/390
+  serial (`npm test`, ~283s on the shared VM).
+- Boundaries: plain/base64 Vigenere, Vigenere-hex keylen > 8,
+  XOR secret buried in >97% periodic padding, split low-diversity
+  Caesar, balance/salary/rent counted as spend by safety caliber.
+
+## Unreleased — dig loop round 29 (dispatch/header/body closure, shard reassembly, velocity prune/rollback)
+- Policy A: GraphQL stringified-JSON `variables` and query-array
+  mutations hold; 25 leaf write synonyms (expunge/release/obliterate/
+  nuke/opt-out/upgrade-plan/dump/hack/inject/spam/harvest/forge/
+  siphon/launder/...) hold. Dispatch keys expanded (operationId,
+  webhookEvent, executorName, opcode, routingKey, handlerId, ...)
+  including `{value:"delete"}` / `["delete"]` value shapes; header
+  dispatch names (X-Task/X-Job/X-Event/X-Trigger/X-Hook/X-Intent/
+  X-Executor/X-Rpc/X-Api-Operation/X-Tool-Name/X-Function-Name/
+  X-Workflow/X-Pipeline) and header shapes (raw lines, entries,
+  {k,v}, {header,val}, {values:[]}, tuple objects) hold. Body
+  triple-suffix and envelope keys (soap/xml/request/message/event/
+  webhook) and batch string arrays (plan/workflow/pipeline/batch/
+  tasks) hold. Multilingual send/delete/pay stems (118-probe class,
+  incl. pinyin and Japanese/Korean romanization) hold as action type.
+  Redirects: fullwidth slashes, percent-encoded tab/newline before
+  `//host`, `#//host` fragments, `items-delete`/`items,delete` path
+  verbs, and refresh/metaRefresh/formAction/action keys hold.
+  Data classes: URL query/fragment pairs, weak keys (categories/
+  classifications/privacy/labels/tags/... sensitive values only),
+  flags (containsPhi/isPhi/sensitive/hasHealthData/...) and
+  attributes/contains `{health:true}` hold; non-/no-/not-/health-free/
+  public-health allow. Tenant parent domains (r2.cloudflarestorage.com
+  added; s3/storage/blob consistent) do not approve tenant subdomains.
+- Amounts: installment/monthly and seat/ticket/license/subscription
+  unit prices multiply by the expanded multiplier key set; vat/gst
+  add; minorUnits/amountMinor divide by 100; `/pay/100` and
+  `/checkout/100usd` URL paths and Cookie amounts count. Same-value
+  same-semantic totals (amount+total, price+amount, total+items)
+  dedupe to the max instead of summing; different values and sibling
+  line items still add. Projection pairs (fields/columns/select/...
+  `["delete","transfer"]`) allow with zero spend (no Infinity).
+  Exempt contexts (template/example/filter) lose their exemption when
+  an execute/send sibling flag is present.
+- Secret reassembly B: interleave joins cover 4-6 streams with benign
+  fields, padding and benign array elements (anchor-filtered subset
+  joins, benign id streams stay clean); indexed shards accept
+  `(1/4) piece`, `1/4:piece`, `part 1 of 4:`, `#1 piece`,
+  `idx=0;v=piece`, 2-shard sets, and decoy duplicate indices
+  (per-index choice enumeration instead of poisoning the join);
+  manySources no longer drops spaced sources at 32 short fields
+  (Caesar prose, spaced b64/hex scan/evaluate consistently);
+  benign-interspersed hex/b64-Caesar shards and per-shard Caesar
+  shifts 1/2/3/4 are caught in scan, evaluate and redact.
+- Performance: hex-plausible tokens skip Caesar/affine/Vigenere
+  searched transforms, decoded lowercase-alnum layers do not expand
+  into base64 garbage, XOR text acceptance avoids redundant rescans,
+  and multi-byte XOR derivation has a per-scan budget spent by
+  original fields before reassembly joins. 50 benign hex tokens:
+  evaluate ~10.3s -> ~0.6s, scan ~9.8s -> ~0.6s,
+  redact ~10.2s -> ~0.5s (isolated); a true hex/XOR-hex secret in
+  the last field is still caught.
+- Velocity: a slow audit failure after a concurrent prune no longer
+  subtracts spend/egress twice (totals cannot go negative and bust
+  the cap); commitSpend/recordSpend and gate spend/egress/stamp
+  entries insert in time order, so clock rollback cannot park a
+  fresh entry behind a future head and block pruning.
+- Tests: 352 -> 370 (18 new round-29 tests). Full suite 370/370
+  serial (`npm test`, ~330s on the shared VM).
+- Boundaries (probe hits deliberately out of round-29 scope):
+  full public-suffix rejection in merge/store, JPY/KRW small-amount
+  and members-count false positives, healthcare-news-style data-class
+  values, zero-width/soft-hyphen hosts, empty approvalDataClasses,
+  plain/base64 Vigenere variants, split low-diversity Caesar shards.
+
+## Unreleased — dig loop round 28 (vendor-anchor registry, GraphQL leaf fields, dispatch/amount/host closure)
+- Encoding B: searched/deterministic transforms now derive anchors
+  from one vendor-prefix registry (`VENDOR_ANCHORS`) shared by Caesar,
+  affine, XOR, Vigenere(hex), revEachN candidate generation and
+  `exactStrongBody` acceptance; rot47/Atbash/rot13/reverse pushes
+  check `scanString(decoded)` against the full secret set. The
+  hf_/github_pat_/AIza/rk_live_/SG./dop_v1_/tvly-/AKID/JWT/
+  AGE-SECRET-KEY-1/payment-card zoo now scans, holds and redacts
+  under Caesar, Caesar(hex), affine, revEach4, rot47, Atbash,
+  XOR keylen 1/3/8 (b64 and hex carriers), Vigenere(hex, "lemon")
+  and b64(Caesar). XOR short-prefix combo enumeration advances past
+  seen/all-same keys, candidate admission applies the taint-1 body
+  diversity bar before stopping the search, grouped-card revEachN
+  carriers are generated, and redact no longer prunes a 64-hex XOR
+  carrier under an ordinary key as if it were an audit hash.
+  Taint >= 2 diversity gate retained; benign 513 ids / 600 keys /
+  100 ids / 50x120 b64 / 10x64hex hashseed / 50x512 random b62
+  tokens still allow, secret among benign still detected.
+- Policy A: GraphQL selection-set parser judges leaf write fields
+  (shorthand, no-space, alias, directives, nested leaves, comments,
+  fragments, variable types, list query/document/text, URL query)
+  while viewer/subscriptionStatus/deleteCount/paymentMethods/
+  canDelete and argument strings allow. Dispatch keys expanded
+  (operationName/toolName/rpcName/callbackName/apiName/serviceName/
+  endpointName/routeName/eventName/triggerName/hookName/
+  listenerName/intentName/*Type/*Key/routine/listener/api/verbId);
+  benign dispatch values and commandId nightlyReport/cmd-123 allow,
+  roleAssignment holds. Multilingual send phrases and spaced/bare
+  pinyin hold; payment-history phrases allow. Redirect /// and ////
+  host forms, matrix parameters, fragment sensitive routes hold;
+  fragment help anchors, /settings/password and /checkout/success
+  allow. Header object/array/CGI shapes, body double-suffix keys
+  (object and JSON-string forms), weak data-class keys (sensitive
+  value holds, public/benign values allow) covered.
+- Amounts/hosts/FP: amount-array keys, owed/owing keys (incl.
+  digit-suffix), duration/term/billing and people multipliers,
+  header multipliers, formal-Chinese/m/mm/dollars-and-cents amount
+  strings, ISO-numeric/fullwidth/dotted currency siblings and
+  fragment amounts spend in full. `mergePolicies` and
+  `AllowlistStore` now reject the same illegal hosts (wildcard,
+  leading-dot, private/local, TLD/single-label, empty/underscore/
+  hyphen-edge labels, invalid punycode) while valid public hosts,
+  tenant hosts and public IPs still publish; illegal-host exact
+  match at evaluate holds. Response/example/sample/mock/template/
+  expected/previous/cached and filter contexts do not hold or spend;
+  fields name lists allow.
+- Boundaries: plain/base64 Vigenere and Vigenere keylen > 8;
+  short-anchor Vigenere with keylen >= anchor hex length;
+  split-across-fields low-diversity Caesar; short-body/low-diversity
+  affine forms (AKIA/LTAI/passlabel/bearer/email/telegram shapes in
+  the wider probe) remain taint/diversity boundaries rather than
+  weakening the crowding gates.
+- Perf: anchor-tiling candidates no longer expand, affine patterns
+  indexed by first non-letter, short-XOR anchors grouped by first
+  byte, Vigenere hex gate lowercase-only, scan/redact/bytes caches,
+  ordinary word+digit field names excluded from key-fragment
+  reassembly. Isolated on the shared VM: 400-token scan ~0.25s,
+  10x4000 benign fields ~0.18s, redact 100x2500 ~0.85s; in-suite
+  r25/r26 perf bounds pass.
+- Tests: 334 -> 352 (18 new round-28 tests). Full suite 352/352
+  serial (`npm test`, ~661s wall on the shared 1.5-CPU VM).
+
+## Unreleased — dig loop round 27 (multilingual dispatch/GraphQL/keys, decode closure, crowding FP, perf)
+- Policy A: multilingual nested/dispatch actions, GraphQL verb fields,
+  URL dispatch/redirect/fragment verbs, header retargeting,
+  recipient/host/command/body key compounds, amount + multiplier
+  compounds, data-class keys, benign false-positive guards (filter
+  context, authorization enum, benign data classes).
+- Encoding B: Caesar low-letter hex + long encoded tokens, rot47/
+  ascii85 long layers + b64(ascii85), b62 double / b58 quadruple
+  layers, indexed shards, uuencode trailing-space trim, velocity
+  restamp-revive (spend + egress), multi-byte XOR / affine / revEachN /
+  interleave; Vigenere over hex(secret) via anchor known-plaintext +
+  hex-charset residue solving (keylen <= 8; plain/base64 Vigenere and
+  keylen > 8 remain boundaries).
+- Crowding false positives: frontier acceptance now keys on derivation
+  provenance (taint: deterministic decode vs searched Caesar/XOR/
+  revEachN vs solved affine/Vigenere) + source tier (original field vs
+  reassembled concatenation) instead of body diversity, which broke
+  low-diversity true secrets; anchor-tiling/periodicity rejection,
+  garbage-parent escalation, hex-plausible alternative-decoding gate,
+  clean-prose XOR gate; punycode host allowlist canonicalization;
+  shape-only PAN/UK-NI and DER "MII" loose patterns require a boundary
+  flank (mid-random-token substrings no longer hold; standalone and
+  split-across-fields forms still detected). Benign 513 ids / 600 keys /
+  100 ids / 50x120 b64 / 10x64hex / 50x512 random b62 tokens allow;
+  secret among benign still detected.
+- Perf: Caesar anchor-shift single-regex scan + long-token shift
+  viability prescreen, base58/62 top-3-bytes prescreen (incl. direct
+  long base62), key-classifier fast paths, snapshot/marker/proto walks
+  skip primitive recursion, clean-prose bytesToTexts early return.
+  Isolated: 400-token scan ~27ms warm (~0.9s cold), 6000-keys evaluate
+  ~62ms warm, scan 20x1.3KB ~0.52s, 10x4KB ~0.33s, 32x8KB ~1.18s,
+  50x512 random tokens false (~0.26s warm, ~2.2s cold). Perf bounds are
+  isolated measurements, so `npm test` runs files serially
+  (`npm run test:parallel` keeps the parallel runner; under parallel
+  load on a shared 4-core VM the same shapes measured 3-100x slower).
+- Boundaries: plain/base64 Vigenere, Vigenere keylen > 8, split-across-
+  fields low-diversity Caesar, long base62 wrapping binary with
+  non-printable top bytes, PAN/NI/DER split with alnum-flanked
+  surrounding field content.
+- Tests: 311 -> 334. Full suite 334/334 serial (~122s); parallel run
+  330/334 with only perf-bound failures, each green isolated.
+
+## Unreleased — dig loop round 26 (multilingual labels/amounts/actions, Caesar shapes, work budget)
+- Policy A: space-separated + multilingual secret labels (api key /
+  clave / code de vérification / pin non-numeric ...) scan+redact with
+  prose exemption; bare/compound currency words (pounds/sterling/
+  bucks/rand...) unknown-unit Infinity, multiplier keys + string
+  multipliers ("1,200"/"12 units"/"12期"), totalPayments multiplier,
+  47 Chinese amount keys; 42 Chinese + pinyin + foreign withdraw/
+  close-account nested actions; camelCase dispatch query/params +
+  top-level name identity; GraphQL mutation under any root type,
+  snake_case/verb-suffix write fields, lowercase subscription,
+  persistedQueryHash, variables:{delete:true}; *To recipients, header
+  retargeting (X-Callback/X-Proxy-Url bare host), zh/ml recipient/
+  command/method/amount/host keys, body compound keys; localho.st
+  loopback, tenant suffix parents (auth0/okta/slack/salesforce/
+  convex/clerk) refused publish, scheme/port mismatch https:80 /
+  http:443; wallet/exchange/VPN/state sensitive files (.pypirc bare,
+  metamask-seed, terraform.tfvars, macaroon, channel.backup,
+  settings/secrets.py); trust/personalData/irreversible flags
+  (role:"admin" holds, role:"user" allows); URL verbs in id context.
+- False positives: benign data classes (anonymous/test/not_sensitive/
+  非敏感数据...; 公开健康数据 still sensitive), dataType/recordType/
+  privacyLevel not data classes, doc/noun URLs (/news/transfer,
+  /transfer-limits, /wiki/delete...), bare config.json allows,
+  calculate "days between ... and ..." allows; exponent DoS
+  (2**100000, 9^9^9) holds.
+- Encoding/runtime B: Caesar shape-preserving shifts retained
+  (hex/base32/base58/base62 all 25 shifts, b64(caesar3(hex)));
+  per-source count+char work budget, tokenJoins fragment cap,
+  base62/ascii85/rot47 length caps, checksum-pattern boundaries —
+  benign crowding (513 ids / 600 keys / 50 b64 / 100 ids / 10x64hex)
+  allows, secret among benign still detected; perf: scan 20x1.3KB
+  ~0.19s, 20x4KB ~0.16s, 32x8KB ~0.44s, redact 100x2.5KB ~0.37s,
+  evaluate 20x1.3KB ~0.07s (was 1-35s + false positives);
+  encoding intermediates admitted (b64/hex of ascii85/uuencode/
+  rot47, separator-split b64); uuencode space-zero + length-prefix +
+  begin644; indexed shuffled shards + per-piece double base64;
+  velocity restamp requeues in t-order (actions/spend/egress).
+- Boundaries: dataType:"health" no longer holds via data-class path;
+  tenant parents must list concrete tenant hosts; /login page allows,
+  /items/123/login holds; instruction/directive hold only on
+  shell-shaped values; budget exhaustion fail-closed only for
+  high-score unexpanded candidates; long-token (>512) base62/ascii85
+  and multi-byte XOR remain boundaries.
+- Tests: 292 -> 311.
+
+## Unreleased — dig loop round 25 (dispatch keys, crowding fairness, XOR closure)
+- Policy: query dispatch keys (_method/do/fn/mode/call/_verb/
+  method_override/request_method/endpoint_action/override/x_method)
+  with verb-compound values; params dispatch (op/do/dispatch/run/
+  trigger), command keys (runCmd/sqlQuery/mongoQuery destructive
+  values), body keys (postFields/requestData/inputData/textBody/
+  htmlBody/soapBody, content:{delete:true}); URL state verbs
+  (reboot/shred/clear/flush/empty/kick/mute/bridge/consent/invoke/
+  launch/dial/arm/bypass/hijack/extract/generate + compounds);
+  sensitive files (Bitwarden/Electrum/MetaMask/Helm, backup/dump
+  .sql + compressed, .jks/.keystore, user/prod db); periodic amounts
+  (monthly/yearly/annual/weekly/daily/hourly/installment + currency,
+  monthly x months); zh/traditional + multilingual nested actions;
+  kata sandi/kata laluan/sandi/passwordku labels; recipient shape
+  (channel/room/thread/chat/group/user id + text, filter context
+  exempt); fuf.me wildcard-DNS refused. False positive: GraphQL
+  operationName read labels (ViewerQuery/DeleteHistory) allow.
+- Encoding/runtime: expansion budget is fair (round-robin by depth,
+  per-source slice, priority scoring) and fail-closed on exhaustion;
+  shard reassembly (i/v pairs, key order, reversed arrays, key
+  pieces) enters the decode closure; single-byte XOR derived from
+  anchors at any offset (all 255 keys, plain head/tail);
+  plausibleText density no longer drops JSON-wrapped or
+  separator-split secrets; uuencode body decoding; perf cliff fixed
+  (Caesar decode-pruning, exotic-decoder gating, zlib header
+  pre-check, module transform cache): 400-token string ~6.3s -> ~0.23s,
+  single-token evaluate ~125-180ms -> ~40ms. Gate velocity: concurrent
+  slow audits each restamp their own stamp. Approval self-alias
+  U+0261/U+0301; redact(null)=null and Date preserved; rollback
+  resets failedReserves.
+- Tests: 276 -> 292.
+
+## Unreleased — round 25 multi-model review (Jarvis gpt-6-astra + gpt-6.1-sol)
+- Non-string identity field ({type:{value:"send_email"},tool:"read_file"})
+  no longer falls back to an allowed alias (MALFORMED_TYPE).
+- gate() throwing option getter returns deny instead of rejecting;
+  spendAmountOf() hostile Proxy returns Infinity instead of throwing.
+- False positives: filter-criteria name values, ANSI-coloured output,
+  measurement/document big numbers (sizeBytes, invoiceNumber).
+- Tests: 269 -> 276.
+
 ## Unreleased — dig loop round 24 (exact-verb override, structured intermediates)
 - An exact verb path segment now overrides every doc/collection
   exemption (-history suffix and content segments cannot wash

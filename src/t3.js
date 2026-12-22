@@ -58,31 +58,74 @@ async function connectEmailOtp(email, getOtpCode, env) {
  */
 export async function authenticateViaEmailOtp(opts = {}) {
   if (!opts || typeof opts !== "object") throw new TypeError("options object required");
-  for (const k of Object.keys(opts)) if (!["email","getOtpCode","env"].includes(k)) throw new TypeError(`unknown option '${k.slice(0,64)}' (config fail-closed)`);
-  const { email = process.env.T3N_EMAIL, getOtpCode, env = process.env.T3N_ENV || "testnet" } = opts;
+  for (const k of Object.keys(opts)) if (!["email","getOtpCode","env","timeoutMs"].includes(k)) throw new TypeError(`unknown option '${k.slice(0,64)}' (config fail-closed)`);
+  const { email = process.env.T3N_EMAIL, getOtpCode, env = process.env.T3N_ENV || "testnet", timeoutMs } = opts;
+  const limit = resolveTimeoutMs(timeoutMs);
   if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) || typeof getOtpCode !== "function")
     throw new Error("valid email and getOtpCode callback required");
-  const { client, tenantDid } = await connectEmailOtp(email.trim().toLowerCase(), getOtpCode, env);
-  let balance = null;
-  try { balance = await client.getBalance?.(); } catch { balance = null; }
-  return { mode: "t3n-email-otp", env, tenantDid, balance };
+  if (limit === 0) throw new Error("authenticateViaEmailOtp timed out after 0ms");
+  // Bounded like authenticateOnly (round36): default 15s, env
+  // GATEKEEPER_AUTH_TIMEOUT_MS, max 300s. The bound covers the OTP
+  // callback too, so a human typing a code should pass a larger
+  // timeoutMs; a hung SDK/network/callback must not hang the caller.
+  return withTimeout((async () => {
+    const { client, tenantDid } = await connectEmailOtp(email.trim().toLowerCase(), getOtpCode, env);
+    let balance = null;
+    try { balance = await client.getBalance?.(); } catch { balance = null; }
+    return { mode: "t3n-email-otp", env, tenantDid, balance };
+  })(), limit, "authenticateViaEmailOtp");
 }
 
-/** Authenticate only: prove the key, read back the canonical DID. No writes, no credits spent on org/agent creation. */
+function resolveTimeoutMs(v) {
+  const raw = v === undefined ? process.env.GATEKEEPER_AUTH_TIMEOUT_MS : v;
+  if (raw === undefined || raw === null || raw === "") return 15_000;
+  const n = typeof raw === "string" ? (/^\d+$/.test(raw.trim()) ? Number(raw.trim()) : NaN) : raw;
+  if (!Number.isInteger(n) || n < 0 || n > 300_000)
+    throw new TypeError("timeoutMs must be an integer 0..300000 (config fail-closed)");
+  return n;
+}
+async function withTimeout(promise, timeoutMs, label) {
+  if (timeoutMs === 0) { promise.catch(() => {}); throw new Error(label + " timed out after 0ms"); }
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label + " timed out after " + timeoutMs + "ms")), timeoutMs); timer.unref?.(); }),
+    ]);
+  } finally { clearTimeout(timer); promise.catch(() => {}); } // late rejection must not crash the CLI
+}
+
+/** Authenticate only: prove the key, read back the canonical DID. No writes, no credits spent on org/agent creation. Bounded by timeoutMs (default 15s, env GATEKEEPER_AUTH_TIMEOUT_MS): a hung SDK/network must not hang the CLI. */
 export async function authenticateOnly(opts = {}) {
   if (!opts || typeof opts !== "object") throw new TypeError("options object required (pass {apiKey}, not a bare key string)");
-  for (const k of Object.keys(opts)) if (!["apiKey","env"].includes(k)) throw new TypeError(`unknown option '${k.slice(0,64)}' (config fail-closed)`);
-  const { apiKey = process.env.T3N_API_KEY, env = process.env.T3N_ENV || "testnet" } = opts;
+  for (const k of Object.keys(opts)) if (!["apiKey","env","timeoutMs"].includes(k)) throw new TypeError(`unknown option '${k.slice(0,64)}' (config fail-closed)`);
+  const { apiKey = process.env.T3N_API_KEY, env = process.env.T3N_ENV || "testnet", timeoutMs } = opts;
+  const limit = resolveTimeoutMs(timeoutMs);
   if (!apiKey) return { mode: "offline", tenantDid: null, note: "T3N_API_KEY not set; offline mode" };
-  const { tenantDid } = await connect(assertKeyFormat(apiKey), env);
+  const key = assertKeyFormat(apiKey);
+  if (limit === 0) throw new Error("authenticateOnly timed out after 0ms");
+  const { tenantDid } = await withTimeout(connect(key, env), limit, "authenticateOnly");
   return { mode: "t3n", env, tenantDid };
 }
 
-export async function bindIdentity() {
+export async function bindIdentity(opts = {}) {
+  if (!opts || typeof opts !== "object" || Array.isArray(opts)) throw new TypeError("options object required");
+  for (const k of Object.keys(opts)) if (!["env","timeoutMs"].includes(k)) throw new TypeError(`unknown option '${k.slice(0,64)}' (config fail-closed)`);
+  const limit = resolveTimeoutMs(opts.timeoutMs);
   const apiKey = process.env.T3N_API_KEY;
   if (!apiKey) return { mode: "offline", agentDid: null, note: "T3N_API_KEY not set; offline mode" };
-  const env = process.env.T3N_ENV || "testnet";
-  const { client, tenantDid } = await connect(assertKeyFormat(apiKey), env);
+  const env = opts.env || process.env.T3N_ENV || "testnet";
+  const key = assertKeyFormat(apiKey);
+  if (limit === 0) throw new Error("bindIdentity timed out after 0ms");
+  // Bounded like authenticateOnly (round36). Timeout does not cancel
+  // the underlying SDK calls: a createOrganisation/createAgent that
+  // lands after the bound still happened (creation is not
+  // idempotent), so reconcile ORG_DID/AGENT_DID before retrying.
+  return withTimeout(bindIdentityInner(key, env), limit, "bindIdentity");
+}
+
+async function bindIdentityInner(apiKey, env) {
+  const { client, tenantDid } = await connect(apiKey, env);
   let orgDid = process.env.ORG_DID;
   if (!orgDid) {
     const org = await client.createOrganisation("Gatekeeper");

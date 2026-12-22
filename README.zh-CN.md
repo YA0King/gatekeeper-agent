@@ -1,6 +1,6 @@
 # Gatekeeper — AI agent 的权限守门员与审计日志
 
-![tests: 269 passing](https://img.shields.io/badge/tests-269%20passing-brightgreen)
+![tests: 513 passing](https://img.shields.io/badge/tests-513%20passing-brightgreen)
 ![license: MIT](https://img.shields.io/badge/license-MIT-blue)
 ![node: >=18](https://img.shields.io/badge/node-%3E%3D18-brightgreen)
 
@@ -140,7 +140,7 @@ Node 库/CLI）。
 
 ```bash
 npm install
-npm test                 # 247 个测试：默认拒绝、红队绕过构造、脱敏语料、链/HMAC/锚点攻击、
+npm test                 # 513 个测试：默认拒绝、红队绕过构造、脱敏语料、链/HMAC/锚点攻击、
                          # 审批绑定+两阶段+时钟偏差、策略合并+影子模式、
                          # BIP39 助记词检测（英文+中文）、速率上限、CLI stdin/JSON/退出码、
                          # 种子属性测试（2000 个随机动作）与混沌输入
@@ -175,6 +175,13 @@ credits 为零，付不起 org/agent 创建。
 3. 完整绑定：`bindIdentity()` 先认证，首次运行创建组织与 agent。
    把输出的 `ORG_DID` / `AGENT_DID` 和返回的 `agentApiKey` 加密保存
    （创建非幂等且按 credits 计量），后续运行放进环境变量避免重复创建。
+   三条认证路径（`authenticateOnly()`、`bindIdentity({timeoutMs})`、
+   `authenticateViaEmailOtp({timeoutMs})`）都有时间上限（默认 15 秒，
+   环境变量 `GATEKEEPER_AUTH_TIMEOUT_MS`，最大 300 秒；真人输 OTP 时
+   传更大的 `timeoutMs`）。`bindIdentity` 超时不取消已发出的 SDK
+   调用，重试前先核对 `ORG_DID`/`AGENT_DID`。审批配额拒绝（全局/
+   单 agent/未建立 cohort 上限）由 `request()` 返回 `{ok:false, why}`
+   而非抛错，洪泛打不崩守门循环。
 
 ## 已知边界（诚实清单）
 
@@ -203,6 +210,11 @@ credits 为零，付不起 org/agent 创建。
   租户子域名时请列精确主机。
 - 云/控制面路径（对象存储主机、`/admin`、K8s secrets/serviceaccount
   token、实例元数据路径）即使在白名单主机上也拦截。
+- 扫描/脱敏有 5 秒同步预算：合法扫描超过预算的载荷会被拦截/
+  过度脱敏（默认拒绝），永不自动放行或泄露。明文/base64 Vigenere
+  检测覆盖长锚点（github_pat_/password=/Bearer/AGE）且密钥长
+  <= 锚点长-2（弱锚点 password=/Bearer 还需 >=2 个密钥重复对，
+  否则无空格代码会制造标签）；更长密钥与短锚点（AKIA）仍是边界。
 
 ## 常见问题（FAQ）
 

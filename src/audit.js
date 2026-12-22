@@ -5,7 +5,7 @@
 // only against edits that don't recompute — export checkpoints either way.
 import { createHash, createHmac, timingSafeEqual, randomBytes } from "node:crypto";
 import { appendFileSync, readFileSync, existsSync, fsyncSync, openSync, closeSync, writeSync, statSync, lstatSync, fchmodSync, readSync, unlinkSync, truncateSync, renameSync, fstatSync, constants as fsConstants } from "node:fs";
-import { redact, parseActionJson, snapshotAction } from "./policy.js";
+import { redact, scanPayload, parseActionJson, snapshotAction, streamingStringDigest } from "./policy.js";
 
 const GENESIS = "0".repeat(64);
 
@@ -19,7 +19,9 @@ export function canonical(v, seen = new Map(), depth = 0) {
   if (v === undefined) return '["$undefined"]';
   if (v === null) return "null";
   const t = typeof v;
-  if (t === "string") return JSON.stringify(v); // exact bytes: no NFC merging
+  if (t === "string") return v.length > 65_536 // round38: bounded streaming-hash token, never a giant JSON string
+    ? `["$bigstring",${v.length},${JSON.stringify(streamingStringDigest(v))}]`
+    : JSON.stringify(v); // exact bytes: no NFC merging
   if (t === "number") return Number.isFinite(v) ? JSON.stringify(Object.is(v, -0) ? 0 : v) : `["$number",${JSON.stringify(String(v))}]`;
   if (t === "bigint") return `["$bigint",${JSON.stringify(v.toString())}]`;
   if (t === "boolean") return JSON.stringify(v);
@@ -255,8 +257,9 @@ export class AuditLog {
       let fresh;
       try { fresh = new AuditLog(this.path, this.hmacKey ? { hmacKey: this.hmacKey, maxFileBytes: this.maxFileBytes ?? undefined } : { hmacKey: null, maxFileBytes: this.maxFileBytes ?? undefined }); }
       catch { return { ok: false, why: "post-recovery reload failed (fail-closed; corrupt state retained)" }; }
-      const fv = fresh.verify();
-      if (fresh.corrupt || !fv.ok || fresh.entries.length !== this.entries.length || fresh.lastHash !== this.lastHash)
+      // Fresh ctor already verified the chain (corrupt set on
+      // failure); a second verify() doubled recovery cost (round37).
+      if (fresh.corrupt || fresh.entries.length !== this.entries.length || fresh.lastHash !== this.lastHash)
         return { ok: false, why: "post-recovery verification failed (fail-closed; corrupt state retained)" };
       this.entries = fresh.entries; this.lastHash = fresh.lastHash;
       this.fileSize = fresh.fileSize; this._badLines = [];
@@ -283,7 +286,9 @@ export class AuditLog {
   _diskMatchesMemory() {
     try {
       const fresh = new AuditLog(this.path, this.hmacKey ? { hmacKey: this.hmacKey, maxFileBytes: this.maxFileBytes ?? undefined } : { hmacKey: null, maxFileBytes: this.maxFileBytes ?? undefined });
-      return !fresh.corrupt && fresh.verify().ok
+      // Ctor verified the on-disk chain and set corrupt on failure;
+      // verify() again here doubled the touch-append cost (round37).
+      return !fresh.corrupt
         && fresh.entries.length === this.entries.length
         && fresh.lastHash === this.lastHash;
     } catch { return false; }
@@ -330,20 +335,67 @@ export class AuditLog {
     };
     const entry = {
       seq: this.entries.length, ts: new Date().toISOString(),
-      agentDid: typeof agentDid === "string" && agentDid ? redact(agentDid.slice(0, 256).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "")) : "offline:no-did",
+      // Stored form is 256 chars: redact a 512-char window covering
+      // it (a secret crossing the 256 boundary is still recognized
+      // whole) instead of redacting a 64KB identity string (round33).
+      agentDid: typeof agentDid === "string" && agentDid ? redact(agentDid.slice(0, 512).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "")).slice(0, 256) : "offline:no-did", // slice BEFORE regex (round37: 20MB DID fully processed)
       action: (() => { const r = jsonSafe(redact(action)); const j = JSON.stringify(r) ?? "";
-        return Buffer.byteLength(j, "utf8") > 65_536 ? { __gatekeeper_truncated: true, bytes: Buffer.byteLength(j, "utf8"), type: typeof r?.type === "string" ? r.type.slice(0, 64) : "unknown" } : r; })(),
+        // Round-38: deadline-expired redact can return a bare string;
+        // storing it would brick verify()'s action-object check.
+        return (!r || typeof r !== "object" || Array.isArray(r) || Buffer.byteLength(j, "utf8") > 65_536)
+          ? { __gatekeeper_truncated: true, bytes: Buffer.byteLength(j, "utf8"), type: typeof r?.type === "string" ? r.type.slice(0, 64) : "unknown" } : r; })(),
       actionDigest: actionDigest(action),
       decision: DECISIONS.has(decision) ? decision : "require_approval",
-      reasons: jsonSafe(redact((Array.isArray(reasons) ? reasons : []).slice(0, 50).map((r) => r.slice(0, 512)))),
+      // Reasons are judged as a WHOLE array too (round35): a secret
+      // sharded across reason strings ("sk-A","b3dE",...) survived
+      // per-item redaction verbatim in the audit file.
+      reasons: jsonSafe((() => { const rs = (Array.isArray(reasons) ? reasons : []).slice(0, 50)
+          .map((r) => String(r).slice(0, 1024));
+        if (rs.length > 1 && scanPayload(rs)) {
+          const whole = redact(rs);
+          if (Array.isArray(whole)) return whole.map((r) => String(r).slice(0, 512));
+          return rs.map(() => "[REDACTED]");
+        }
+        return rs.map((r) => redact(r).slice(0, 512)); })()), // stored form is 512 chars: redact a bounded window covering it (50x100KB reasons DoS)
       approver: typeof approver === "string"
-        ? (redact(approver) !== approver ? "[REDACTED]"
+        ? (redact(approver.slice(0, 512)) !== approver.slice(0, 512) ? "[REDACTED]" // window covers stored 200 (round33)
           : approver.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "").slice(0, 200)) : null,
       prev: this.lastHash,
     };
     entry.hash = hash(canonical(entry));
     if (this.hmacKey) entry.mac = this.macFor(entry);
     let diskVerified = false;
+    // Round-37: verify the on-disk chain BEFORE taking the lock when
+    // the stamp moved (touch/same-size edit); inside the lock, an
+    // unchanged stamp skips the re-verify, so lock hold time stays
+    // O(append) instead of O(chain). A stamp that moves again
+    // between pre-verify and lock still re-verifies under the lock.
+    let preVerifiedStamp = null;
+    if (this.path && (this.fileSize ?? 0) > 0
+        && (!this._verifyCache || !this._verifyCache.ok || this._verifyCache.stamp !== this._fileStamp())) {
+      const stampBefore = this._fileStamp();
+      try { if (existsSync(this.path) && statSync(this.path).size === this.fileSize
+          && this._diskMatchesMemory() && this._fileStamp() === stampBefore)
+        preVerifiedStamp = stampBefore; } catch {}
+    }
+    // Round-38: size-change (external append) reload+verify OUTSIDE
+    // the lock; inside, an unchanged stamp adopts the pre-verified
+    // chain, so lock hold stays O(append) instead of O(chain). A stamp
+    // that moves again before the lock falls back to in-lock reload.
+    let preAdopt = null;
+    if (this.path) {
+      try {
+        const curSize = existsSync(this.path) ? statSync(this.path).size : 0;
+        if (curSize !== (this.fileSize ?? 0)) {
+          const stampBefore = this._fileStamp();
+          const fresh = new AuditLog(this.path, this.hmacKey ? { hmacKey: this.hmacKey, maxFileBytes: this.maxFileBytes ?? undefined } : { hmacKey: null, maxFileBytes: this.maxFileBytes ?? undefined });
+          const extendsUs = fresh.entries.length >= this.entries.length
+            && (this.entries.length === 0 || fresh.entries[this.entries.length - 1]?.hash === this.lastHash);
+          if (!fresh.corrupt && extendsUs && this._fileStamp() === stampBefore)
+            preAdopt = { fresh, stamp: stampBefore };
+        }
+      } catch {}
+    }
     if (this.path) {
       // Cross-process lock (O_EXCL lockfile, bounded spin) + external-change
       // guard: concurrent appenders serialize instead of forking the chain.
@@ -357,8 +409,10 @@ export class AuditLog {
         let cur = existsSync(this.path) ? statSync(this.path).size : 0;
         if (cur !== (this.fileSize ?? 0)) {
           // Another writer appended (or the file was truncated): reload
-          // and adopt only a verified chain that extends our head.
-          const fresh = new AuditLog(this.path, this.hmacKey ? { hmacKey: this.hmacKey, maxFileBytes: this.maxFileBytes ?? undefined } : { hmacKey: null, maxFileBytes: this.maxFileBytes ?? undefined });
+          // and adopt only a verified chain that extends our head
+          // (round38: pre-verified outside the lock when stamp held).
+          const fresh = (preAdopt && preAdopt.stamp === this._fileStamp()) ? preAdopt.fresh
+            : new AuditLog(this.path, this.hmacKey ? { hmacKey: this.hmacKey, maxFileBytes: this.maxFileBytes ?? undefined } : { hmacKey: null, maxFileBytes: this.maxFileBytes ?? undefined });
           const extendsUs = fresh.entries.length >= this.entries.length
             && (this.entries.length === 0 || fresh.entries[this.entries.length - 1]?.hash === this.lastHash);
           if (fresh.corrupt || !extendsUs)
@@ -377,7 +431,8 @@ export class AuditLog {
         // fully verify the on-disk chain before appending. Appending
         // first and refreshing the cache after would turn chainValid
         // back to true over a same-size tampered middle entry.
-        if (cur > 0 && !diskVerified && (!this._verifyCache || !this._verifyCache.ok || this._verifyCache.stamp !== this._fileStamp())) {
+        if (cur > 0 && !diskVerified && !(preVerifiedStamp && preVerifiedStamp === this._fileStamp())
+            && (!this._verifyCache || !this._verifyCache.ok || this._verifyCache.stamp !== this._fileStamp())) {
           if (!this._diskMatchesMemory()) {
             this.corrupt = { line: 0, why: "audit file changed externally and does not match the loaded chain (tamper?)" };
             this._cacheVerify(false);
@@ -385,6 +440,7 @@ export class AuditLog {
           }
           diskVerified = true;
         }
+        if (preVerifiedStamp && preVerifiedStamp === this._fileStamp()) diskVerified = true;
         if (cur > 0) {
           // Same-size tamper check: tail entry must match our head/seq.
           // Read only the tail chunk (whole-file read per append is
