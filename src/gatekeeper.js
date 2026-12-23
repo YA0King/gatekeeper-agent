@@ -24,11 +24,11 @@ const CREATE_GATE_OPTS = new Set([...GATE_OPTS, "maxActionsPerMinute","maxSpendU
 export function gate(rawAction, opts = {}) {
   return withScanDeadline(SCAN_BUDGET_MS, () => gateInner(rawAction, opts));
 }
-async function gateInner(rawAction, opts = {}) {
+async function gateInner(rawAction, opts = {}, precomputed = null) { // precomputed: CLI batch reuses its egress pre-evaluate snapshot+verdict (round46 C4 double-scan)
   // Typo'd option (polciy, maxSpendUsdPerHou) must not silently fall back
   // to defaults — that is how a spend cap quietly becomes unlimited.
   let optsBad = false;
-  try { optsBad = opts != null && (typeof opts !== "object" || Object.keys(opts).some((k) => !GATE_OPTS.has(k))); }
+  try { optsBad = opts != null && (typeof opts !== "object" || Reflect.ownKeys(opts).some((k) => typeof k !== "string" || !GATE_OPTS.has(k))); } // round45: Symbol/non-enumerable unknown options were invisible to Object.keys
   catch { return { decision: "deny", reasons: ["gate options could not be inspected (fail-closed)"], codes: ["MALFORMED_CONFIG"] }; }
   if (optsBad) {
     try { await opts.log?.append({ agentDid: opts.identity?.agentDid, action: { type: "unknown" }, decision: "deny", reasons: ["unknown gate option (config fail-closed)"] }); } catch {}
@@ -37,8 +37,11 @@ async function gateInner(rawAction, opts = {}) {
   let policy = DEFAULT_POLICY, shadowPolicy = null, log, identity;
   try { ({ policy = DEFAULT_POLICY, shadowPolicy = null, log, identity } = opts ?? {}); }
   catch { return { decision: "deny", reasons: ["gate options could not be read (fail-closed)"], codes: ["MALFORMED_CONFIG"] }; } // throwing option getter must not reject past the gate
+  if ((identity != null && (typeof identity !== "object" || Array.isArray(identity)))
+      || (shadowPolicy != null && (typeof shadowPolicy !== "object" || Array.isArray(shadowPolicy))))
+    return { decision: "deny", reasons: ["identity/shadowPolicy must be objects (config fail-closed)"], codes: ["MALFORMED_CONFIG"] };
   let action;
-  try { action = snapshotAction(rawAction); } // one frozen copy decides + logs
+  try { action = precomputed?.snap ?? snapshotAction(rawAction); } // one frozen copy decides + logs
   catch { // hostile Proxy traps etc.: never throw at the caller, never allow
     try { await log.append({ agentDid: identity?.agentDid, action: { type: "unknown" }, decision: "deny", reasons: ["action could not be snapshotted (fail-closed)"] }); } catch {}
     return { decision: "deny", reasons: ["action could not be snapshotted (fail-closed)"], codes: ["SNAPSHOT_ERROR"] };
@@ -50,7 +53,7 @@ async function gateInner(rawAction, opts = {}) {
       const r = evaluateShadow(action, policy, shadowPolicy);
       verdict = { decision: r.decision, reasons: r.reasons, codes: r.codes };
       shadow = { decision: r.shadow.decision, wouldChange: r.wouldChange, wouldLoosen: r.wouldLoosen };
-    } else verdict = evaluate(action, policy);
+    } else verdict = precomputed?.verdict ?? evaluate(action, policy);
   } catch {
     verdict = { decision: "require_approval", reasons: ["evaluation error (fail-closed)"], codes: ["EVAL_ERROR"] };
   }
@@ -116,11 +119,16 @@ export function egressBytesOf(snap, cap = Infinity) {
 
 export function createGate(opts = {}) {
   if (!opts || typeof opts !== "object") throw new TypeError("createGate opts must be an object (config fail-closed)");
-  for (const k of Object.keys(opts))
-    if (!CREATE_GATE_OPTS.has(k)) throw new TypeError(`unknown createGate option '${k.slice(0, 64)}' (config fail-closed: typo'd caps must not vanish)`);
+  for (const k of Reflect.ownKeys(opts))
+    if (typeof k !== "string" || !CREATE_GATE_OPTS.has(k)) throw new TypeError(`unknown createGate option '${String(k).slice(0, 64)}' (config fail-closed: typo'd caps must not vanish)`);
   const gateOpts = { ...opts }; // capture once: flipping getters must not swap policy/log mid-flight
   if (!gateOpts.log || typeof gateOpts.log.append !== "function")
     throw new TypeError("createGate requires log with append() (config fail-closed: unlogged actions do not run)");
+  if (gateOpts.identity != null && (typeof gateOpts.identity !== "object" || Array.isArray(gateOpts.identity)))
+    throw new TypeError("identity must be an object (config fail-closed)");
+  for (const k of ["policy", "shadowPolicy"])
+    if (gateOpts[k] != null && (typeof gateOpts[k] !== "object" || Array.isArray(gateOpts[k])))
+      throw new TypeError(`${k} must be an object (config fail-closed)`);
   if (gateOpts.identity) gateOpts.identity = snapshotAction(gateOpts.identity); // snapshot first: validate the copy that will be used
   if (gateOpts.identity != null && gateOpts.identity.agentDid != null
       && (typeof gateOpts.identity.agentDid !== "string" || !gateOpts.identity.agentDid.trim()))
@@ -176,7 +184,7 @@ export function createGate(opts = {}) {
   const egressQueue = []; let egressHead = 0, egressTotal = 0;
   const spendQueue = []; let spendHead = 0, spendTotal = 0, pendingTotal = 0;
   const pendingSpends = new Map();
-  let velocitySuppressed = 0, lastPendingFullPrune = 0;
+  let velocitySuppressed = 0, denySuppressed = 0, spendSuppressed = 0, egressSuppressed = 0, lastPendingFullPrune = 0;
   const stampCount = () => stamps.length - stampHead;
   const prunePending = (t) => {
     if (!Number.isFinite(t)) return;
@@ -238,11 +246,7 @@ export function createGate(opts = {}) {
     }
     insertSorted(spendQueue, spendHead, { t, amt }); spendTotal += amt;
   };
-  const gateObj = {
-    gate(rawAction) { // round38 total deadline across evaluate+audit+redact (closure, destructuring-safe)
-      return withScanDeadline(SCAN_BUDGET_MS, () => gateObj._gateInner(rawAction));
-    },
-    async _gateInner(rawAction) {
+  const gateInnerFn = async (rawAction) => {
       const t = now();
       if (!Number.isFinite(t)) {
         try { await gateOpts.log.append({ agentDid: gateOpts.identity?.agentDid, action: { type: "unknown" }, decision: "deny", reasons: ["clock returned non-finite time (fail-closed)"] }); } catch {}
@@ -251,10 +255,24 @@ export function createGate(opts = {}) {
       prune(t);
       if (stampCount() >= perMin && isDeniedAction(rawAction, gateOpts.policy ?? DEFAULT_POLICY)) {
         // Deny must not downgrade to an approvable velocity hold (round40).
-        try { await gateOpts.log.append({ agentDid: gateOpts.identity?.agentDid,
-          action: (() => { const a = snapshotAction(rawAction); return a && typeof a === "object" && !Array.isArray(a) ? a : { type: "unknown" }; })(),
-          decision: "deny", reasons: ["action is on the deny list (velocity cap also exceeded)"] }); } catch {}
-        return { decision: "deny", reasons: ["action is on the deny list (velocity cap also exceeded)"], codes: ["DENY_LIST", "VELOCITY_LIMIT"] };
+        // Round-45 C2: deny flood past the cap appended per-hit
+        // (disk-fill); audit-log the crossing only, count the rest.
+        denySuppressed++;
+        if (denySuppressed === 1) {
+          try { const entry = await gateOpts.log.append({ agentDid: gateOpts.identity?.agentDid,
+            action: (() => { const a = snapshotAction(rawAction); return a && typeof a === "object" && !Array.isArray(a) ? a : { type: "unknown" }; })(),
+            decision: "deny", reasons: ["action is on the deny list (velocity cap also exceeded)"] });
+            if (!entry || !Number.isSafeInteger(entry.seq) || entry.seq < 0 || !/^[0-9a-f]{64}$/.test(entry.hash || "")) throw new Error("audit append uncommitted");
+            return { decision: "deny", reasons: ["action is on the deny list (velocity cap also exceeded)"], codes: ["DENY_LIST", "VELOCITY_LIMIT"], seq: entry.seq, hash: entry.hash };
+          } catch {
+            // Round-46 C2: crossing audit failure must not claim
+            // "audit-logged at crossing" forever — clear the counter
+            // so the next hit retries the crossing append.
+            denySuppressed = 0;
+            return { decision: "deny", reasons: ["action is on the deny list (velocity cap also exceeded); audit log unavailable (fail-closed)"], codes: ["DENY_LIST", "VELOCITY_LIMIT", "AUDIT_UNAVAILABLE"] };
+          }
+        }
+        return { decision: "deny", reasons: [`action is on the deny list (velocity cap also exceeded; ${denySuppressed} denied since crossing, audit-logged at crossing)`], codes: ["DENY_LIST", "VELOCITY_LIMIT"] };
       }
       if (stampCount() >= perMin) {
         // Held actions are audit-logged on cap crossing; a flood beyond
@@ -270,12 +288,13 @@ export function createGate(opts = {}) {
             if (!entry || entry.seq < 0 || !Number.isSafeInteger(entry.seq) || !/^[0-9a-f]{64}$/.test(entry.hash || "")) throw new Error("audit append uncommitted");
             return { decision: "require_approval", reasons: [`velocity cap: ${perMin} actions/minute exceeded (runaway-loop guard)`], codes: ["VELOCITY_LIMIT"], seq: entry.seq, hash: entry.hash };
           } catch {
+            velocitySuppressed = 0; // round46 C2: retry crossing on next hit, never claim logged
             return { decision: "deny", reasons: ["audit log unavailable (fail-closed: unlogged actions do not run)"], codes: ["AUDIT_UNAVAILABLE"] };
           }
         }
         return { decision: "require_approval", reasons: [`velocity cap: ${perMin} actions/minute exceeded (runaway-loop guard; ${velocitySuppressed} held since crossing, audit-logged at crossing)`], codes: ["VELOCITY_LIMIT"] };
       }
-      velocitySuppressed = 0;
+      velocitySuppressed = 0; denySuppressed = 0;
       const stampEntry = { t }; insertSorted(stamps, stampHead, stampEntry); // own entry: concurrent slow audits must each restamp THEMSELVES, not stamps[last]
       // Snapshot once: spend accounting must read the same frozen action
       // the gate decided on, never re-read getters on the raw object.
@@ -310,6 +329,19 @@ export function createGate(opts = {}) {
           verdict = { decision: "require_approval", reasons: [`egress velocity cap: ${egressTotal} + ${bytes} bytes exceeds ${egressCap} bytes/minute (chunked-exfil guard)`], codes: ["EGRESS_VELOCITY"] };
         else if (bytes > 0) { egressEntry = { t, bytes }; insertSorted(egressQueue, egressHead, egressEntry); egressTotal += bytes; }
       }
+      // Round-46 C4: spend/egress velocity holds audit-log the
+      // crossing only; a flood past the cap is counted, not appended
+      // per-hit (same disk-fill guard as velocity/deny crossings).
+      const holdKind = verdict.codes?.includes("SPEND_VELOCITY") ? "spend"
+        : verdict.codes?.includes("EGRESS_VELOCITY") ? "egress" : null;
+      if (holdKind === "spend") { spendSuppressed++; egressSuppressed = 0; }
+      else if (holdKind === "egress") { egressSuppressed++; spendSuppressed = 0; }
+      else { spendSuppressed = 0; egressSuppressed = 0; }
+      const holdCount = holdKind === "spend" ? spendSuppressed : egressSuppressed;
+      if (holdKind && holdCount > 1)
+        return redact({ ...verdict,
+          reasons: [...verdict.reasons, `${holdKind} velocity hold (${holdCount} held since crossing, audit-logged at crossing)`],
+          snapshotDigest: snapshotDigestOf(snap) });
       // Reserve the spend synchronously BEFORE awaiting the audit append:
       // concurrent gate() calls must see each other's spend, or all of
       // them pass the cap check during the await window.
@@ -326,6 +358,8 @@ export function createGate(opts = {}) {
         // and let later spend/egress bust the cap.
         if (spendEntry) { if (spendQueue.indexOf(spendEntry) >= spendHead) spendTotal -= spendEntry.amt; spendEntry.amt = 0; }
         if (egressEntry) { if (egressQueue.indexOf(egressEntry) >= egressHead) egressTotal -= egressEntry.bytes; egressEntry.bytes = 0; }
+        if (holdKind === "spend") spendSuppressed = 0; // round46 C2: retry crossing
+        if (holdKind === "egress") egressSuppressed = 0;
         return { decision: "deny", reasons: ["audit log unavailable (fail-closed: unlogged actions do not run)"], codes: ["AUDIT_UNAVAILABLE"] };
       }
       { const done = now(); if (Number.isFinite(done)) { // slow audit must not age the reservation out of its window
@@ -364,6 +398,10 @@ export function createGate(opts = {}) {
           // stamps where head-prune could not reach it in order).
           stampHead = restamp(stamps, stampHead, stampEntry, 60_000, () => {}); } }
       return redact({ ...verdict, ...(shadow ? { shadow } : {}), seq: entry.seq, hash: entry.hash, snapshotDigest: snapshotDigestOf(snap) });
+  };
+  const gateObj = {
+    gate(rawAction) { // round38 total deadline across evaluate+audit+redact (closure, destructuring-safe)
+      return withScanDeadline(SCAN_BUDGET_MS, () => gateInnerFn(rawAction));
     },
     // Pending-approval budget reservation: without it, N held actions can
     // each look affordable, then all be approved at once and blow the cap.
@@ -453,7 +491,7 @@ export function createGate(opts = {}) {
         pendingSpendUsd: pendingTotal,
         pendingSpendLastHourUsd: pendingTotal,
         egressBytesLastMinute: egressTotal,
-        velocitySuppressed };
+        velocitySuppressed, denySuppressed };
     },
   };
   return gateObj;
@@ -700,9 +738,12 @@ async function main() {
   // process/batch. Cross-process accumulation is createGate()'s job in
   // a long-lived process — a fresh CLI per action resets these counters
   // (documented, not hidden). Env overrides are deployer config.
-  let worst = 0, batchCount = 0, batchBytes = 0, batchSuppressed = 0, batchUnprinted = 0;
+  let worst = 0, batchCount = 0, batchBytes = 0, batchSuppressed = 0, batchUnprinted = 0, batchDenySuppressed = 0, batchVelocitySuppressed = 0, batchEgressSuppressed = 0; // round46 C2: egress/velocity crossings counted separately
+  const snapOrUnknown = (a) => { try { const s2 = snapshotAction(a);
+    return s2 && typeof s2 === "object" && !Array.isArray(s2) ? s2 : { type: "unknown" }; }
+    catch { return { type: "unknown" }; } }; // round45 C7: non-object crossing action is VELOCITY, not AUDIT_UNAVAILABLE
   for (const action of actions) {
-    let v;
+    let v, precomputed = null;
     if (mode === "--stdin") {
       batchCount++;
       // Past the caps, count only: snapshot+egress+print per suppressed
@@ -710,29 +751,60 @@ async function main() {
       if (batchCount > batchMaxActions + 1000 || batchSuppressed > 1000) {
         batchSuppressed++; batchUnprinted++; worst = Math.max(worst, 3); continue;
       }
-      batchBytes += egressBytesOf(snapshotAction(action), batchMaxEgress);
-      if ((batchCount > batchMaxActions || batchBytes > batchMaxEgress)
+      // Round-45 C8: egress counts ALLOWED actions only (createGate
+      // parity) — a denied large action must not top the cap for
+      // later benign actions. Pre-evaluate; gate() verdict stands.
+      const overCount = batchCount > batchMaxActions;
+      let egressOver = false, egressCur = 0;
+      if (!overCount) {
+        // Round-46 C4: snapshot+evaluate ONCE; gateInner reuses the
+        // verdict instead of re-snapshotting and re-scanning (the
+        // double scan doubled crowd-field CLI time).
+        try { const snap = snapshotAction(action);
+          const pre = evaluate(snap, cliPolicy ?? DEFAULT_POLICY);
+          precomputed = { snap, verdict: pre };
+          if (pre?.decision === "allow") {
+            egressCur = egressBytesOf(snap, batchMaxEgress);
+            if (batchBytes + egressCur > batchMaxEgress) egressOver = true;
+            else batchBytes += egressCur;
+          }
+        } catch { precomputed = null; }
+      }
+      if ((overCount || egressOver)
           && isDeniedAction(action, cliPolicy ?? DEFAULT_POLICY)) {
         // Deny must not downgrade to an approvable batch hold (round40).
-        try { const entry = await log.append({ agentDid: identity?.agentDid, action: snapshotAction(action),
-          decision: "deny", reasons: ["action is on the deny list (batch cap also exceeded)"] });
-          v = { decision: "deny", reasons: ["action is on the deny list (batch cap also exceeded)"], codes: ["DENY_LIST", "VELOCITY_LIMIT"], seq: entry.seq };
-        } catch { v = { decision: "deny", reasons: ["audit log unavailable (fail-closed)"], codes: ["AUDIT_UNAVAILABLE"] }; }
-      } else if (batchCount > batchMaxActions || batchBytes > batchMaxEgress) {
+        // Crossing-only audit like createGate (round45 C2).
+        batchDenySuppressed++;
+        if (batchDenySuppressed === 1) {
+          try { const entry = await log.append({ agentDid: identity?.agentDid, action: snapOrUnknown(action),
+            decision: "deny", reasons: ["action is on the deny list (batch cap also exceeded)"] });
+            v = { decision: "deny", reasons: ["action is on the deny list (batch cap also exceeded)"], codes: ["DENY_LIST", "VELOCITY_LIMIT"], seq: entry.seq };
+          } catch { batchDenySuppressed = 0; v = { decision: "deny", reasons: ["audit log unavailable (fail-closed)"], codes: ["AUDIT_UNAVAILABLE"] }; } // round46 C2 retry
+        } else v = { decision: "deny", reasons: [`action is on the deny list (batch cap also exceeded; ${batchDenySuppressed} denied since crossing)`], codes: ["DENY_LIST", "VELOCITY_LIMIT"] };
+      } else if (overCount || egressOver) {
         batchSuppressed++;
-        const reason = batchCount > batchMaxActions
+        // Round-46 C2: an egress crossing must not consume the
+        // velocity crossing's audit slot (shared counter did).
+        const kindCount = overCount ? ++batchVelocitySuppressed : ++batchEgressSuppressed;
+        const reason = overCount
           ? `batch velocity cap: ${batchMaxActions} actions/minute exceeded within this CLI batch (cross-process counters do not accumulate; use createGate for that)`
-          : `batch egress cap: ${batchBytes} bytes exceeds ${batchMaxEgress} bytes/minute within this CLI batch (chunked-exfil guard)`;
-        const code = batchCount > batchMaxActions ? "VELOCITY_LIMIT" : "EGRESS_VELOCITY";
-        if (batchSuppressed === 1) { // audit-log the crossing; a flood is counted, not logged per-hit
+          : `batch egress cap: ${batchBytes + egressCur} bytes exceeds ${batchMaxEgress} bytes/minute within this CLI batch (chunked-exfil guard)`;
+        const code = overCount ? "VELOCITY_LIMIT" : "EGRESS_VELOCITY";
+        if (kindCount === 1) { // audit-log the crossing; a flood is counted, not logged per-hit
           try {
-            const entry = await log.append({ agentDid: identity?.agentDid, action: snapshotAction(action), decision: "require_approval", reasons: [reason] });
+            const entry = await log.append({ agentDid: identity?.agentDid, action: snapOrUnknown(action), decision: "require_approval", reasons: [reason] });
+            if (!entry || !Number.isSafeInteger(entry.seq)) throw new Error("audit append uncommitted");
             v = { decision: "require_approval", reasons: [reason], codes: [code], seq: entry.seq };
-          } catch { v = { decision: "deny", reasons: ["audit log unavailable (fail-closed)"], codes: ["AUDIT_UNAVAILABLE"] }; }
-        } else v = { decision: "require_approval", reasons: [`${reason} (${batchSuppressed} held since crossing)`], codes: [code] };
+          } catch {
+            if (overCount) batchVelocitySuppressed = 0; else batchEgressSuppressed = 0; // round46 C2 retry
+            v = { decision: "deny", reasons: ["audit log unavailable (fail-closed)"], codes: ["AUDIT_UNAVAILABLE"] };
+          }
+        } else v = { decision: "require_approval", reasons: [`${reason} (${kindCount} held since crossing)`], codes: [code] };
       }
     }
-    if (!v) v = await gate(action, { log, identity, policy: cliPolicy ?? (mode === "--demo" ? DEMO_POLICY : DEFAULT_POLICY) });
+    if (!v) v = precomputed
+      ? await withScanDeadline(SCAN_BUDGET_MS, () => gateInner(action, { log, identity, policy: cliPolicy ?? DEFAULT_POLICY }, precomputed))
+      : await gate(action, { log, identity, policy: cliPolicy ?? (mode === "--demo" ? DEMO_POLICY : DEFAULT_POLICY) });
     if (v.decision === "deny") worst = Math.max(worst, 4);
     else if (v.decision === "require_approval") worst = Math.max(worst, 3);
     const type = clean(redact(String(action?.type ?? "unknown"))).slice(0, 64);

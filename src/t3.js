@@ -8,6 +8,14 @@
 // labelled offline mode, identical decisions.
 
 const KEY_RE = /^0x[0-9a-fA-F]{64}$/;
+// Round-45: env was passed to the SDK unvalidated (any string, incl.
+// control chars / non-strings from opts). Environment names are
+// short lowercase identifiers (testnet/mainnet/...).
+function assertEnv(env) {
+  if (typeof env !== "string" || !/^[a-z][a-z0-9-]{0,31}$/.test(env))
+    throw new TypeError("env must be a short lowercase environment name (config fail-closed)");
+  return env;
+}
 
 export function assertKeyFormat(apiKey) {
   if (typeof apiKey !== "string" || !KEY_RE.test(apiKey.trim())) {
@@ -60,8 +68,13 @@ export async function authenticateViaEmailOtp(opts = {}) {
   if (!opts || typeof opts !== "object") throw new TypeError("options object required");
   for (const k of Object.keys(opts)) if (!["email","getOtpCode","env","timeoutMs"].includes(k)) throw new TypeError(`unknown option '${k.slice(0,64)}' (config fail-closed)`);
   const { email = process.env.T3N_EMAIL, getOtpCode, env = process.env.T3N_ENV || "testnet", timeoutMs } = opts;
+  assertEnv(env);
   const limit = resolveTimeoutMs(timeoutMs);
-  if (typeof email !== "string" || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) || typeof getOtpCode !== "function")
+  // Round-45: control characters / oversized email rejected, not
+  // handed to the SDK (header/log injection surface).
+  if (typeof email !== "string" || email.trim().length > 254
+      || /[\u0000-\u001f\u007f]/.test(email)
+      || !/^[^\s@]{1,64}@[^\s@]+\.[^\s@]+$/.test(email.trim()) || typeof getOtpCode !== "function")
     throw new Error("valid email and getOtpCode callback required");
   if (limit === 0) throw new Error("authenticateViaEmailOtp timed out after 0ms");
   // Bounded like authenticateOnly (round36): default 15s, env
@@ -100,6 +113,7 @@ export async function authenticateOnly(opts = {}) {
   if (!opts || typeof opts !== "object") throw new TypeError("options object required (pass {apiKey}, not a bare key string)");
   for (const k of Object.keys(opts)) if (!["apiKey","env","timeoutMs"].includes(k)) throw new TypeError(`unknown option '${k.slice(0,64)}' (config fail-closed)`);
   const { apiKey = process.env.T3N_API_KEY, env = process.env.T3N_ENV || "testnet", timeoutMs } = opts;
+  assertEnv(env);
   const limit = resolveTimeoutMs(timeoutMs);
   if (!apiKey) return { mode: "offline", tenantDid: null, note: "T3N_API_KEY not set; offline mode" };
   const key = assertKeyFormat(apiKey);
@@ -114,7 +128,7 @@ export async function bindIdentity(opts = {}) {
   const limit = resolveTimeoutMs(opts.timeoutMs);
   const apiKey = process.env.T3N_API_KEY;
   if (!apiKey) return { mode: "offline", agentDid: null, note: "T3N_API_KEY not set; offline mode" };
-  const env = opts.env || process.env.T3N_ENV || "testnet";
+  const env = assertEnv(opts.env || process.env.T3N_ENV || "testnet");
   const key = assertKeyFormat(apiKey);
   if (limit === 0) throw new Error("bindIdentity timed out after 0ms");
   // Bounded like authenticateOnly (round36). Timeout does not cancel

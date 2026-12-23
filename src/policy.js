@@ -98,7 +98,7 @@ const SECRET_PATTERNS = [
   /\b(?:set-)?cookie\s*[:=][^\n\r]+/gi,
   /[a-z][a-z0-9+.-]{0,31}:\/\/[^\s/@:]*:[^/@]+@[^\s/]+/gi,
   /\b[A-Za-z0-9_%+-]{1,64}(?:\.[A-Za-z0-9_%+-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,24}\b/g,
-  /(?<![A-Za-z0-9])\d{3}[-. ]\d{2}[-. ]\d{4}(?![A-Za-z0-9])/g,
+  /(?<![A-Za-z0-9])(?<!\d[-. ])\d{3}[-. ]\d{2}[-. ]\d{4}(?![A-Za-z0-9])(?![-. ]\d)/g,
   /\b[A-Za-z]{2}\d{2}[A-Za-z0-9]{11,30}\b/g,
   // Vendor token prefixes (round 9): each requires a long body so the
   // bare prefix in prose ("hf_ model", "fc- club") never matches.
@@ -164,7 +164,7 @@ const SECRET_PATTERNS = [
   /\b[13][a-km-zA-HJ-NP-Z1-9]{25,34}\b/g, // BTC legacy address
   /\b0x[0-9a-fA-F]{40}\b/g, // ETH address
   /\b[xyz]pub[A-Za-z0-9]{50,}\b/g, // extended public key
-  /\b\d{4} \d{4} \d{4}\b/g, // Aadhaar grouping
+  /(?<!\d[ .-])\b\d{4} \d{4} \d{4}\b(?![ .-]\d)/g, // Aadhaar grouping (not a sub-group of a longer run)
   /\b[A-Z]{5}\d{4}[A-Z]\b/g, // India PAN
   /\b[A-Z]{2}\d{6}[A-D]\b/g, // UK NI
   /\b\d{3}\.\d{3}\.\d{3}-\d{2}\b/g, // Brazil CPF
@@ -328,6 +328,7 @@ function recoveryCodeShaped(v) {
 }
 function secretShapedValue(tokens, v) {
   if (v == null || typeof v === "boolean") return false;
+  if (Array.isArray(v)) return v.some((x) => secretShapedValue(tokens, x)); // key/seed: ["hunter2hunter2"] is the same credential in a list
   if (isRecoveryCodeKey(tokens)) return recoveryCodeShaped(v);
   if (typeof v === "number" || typeof v === "bigint") {
     const d = String(v).replace(/\D/g, "");
@@ -336,6 +337,7 @@ function secretShapedValue(tokens, v) {
     if (tokens.includes("routing") && d.length >= 8) return true;
     if (tokens.includes("account") && !tokens.includes("id") && d.length >= 8) return true; // accountId is an identifier, accountNumber is a credential
     if (tokens.includes("verification") && d.length >= 4 && d.length <= 8) return true;
+    if (tokens.some((x) => ["seed","key","session"].includes(x)) && d.length >= 12) return true; // round46 A7 numeric form
     return false;
   }
   if (typeof v !== "string") return false; // nested object: leaves are judged themselves
@@ -348,9 +350,15 @@ function secretShapedValue(tokens, v) {
     if (tokens.includes("routing")) return digits.length >= 8;
     if (tokens.includes("account")) return !tokens.includes("id") && digits.length >= 8; // accountId:"12345678" is an id (card regex still backstops Luhn numbers)
     if (tokens.includes("verification")) return digits.length >= 4;
+    if (tokens.includes("sin") || tokens.includes("pan")) return digits.length >= 9; // SIN is 9 digits
+    // Round-46 A7: seed/key/sessionId carrying a 12-digit number is a
+    // credential value, not an id (abc123 / 8-digit ids stay metadata).
+    if (tokens.some((x) => ["seed","key","session"].includes(x))) return digits.length >= 12;
     return digits.length >= 16;
   }
   if (tokens.includes("pin") && t.length >= 6 && /[A-Za-z]/.test(t) && /\d/.test(t)) return true; // pin: hunter2x9! is a credential, pin: "abc" is a label
+  if (tokens.some((x) => ["pan","sin","session","seed","signature","private","key"].includes(x))
+      && t.length >= 10 && !/\s/.test(t) && /[A-Za-z]/.test(t) && /\d/.test(t)) return true; // round45 A7: pan/sessionId/seed/signature/private/key: "hunter2hunter2" is a credential, "abc123" is an id
   if (tokens.includes("session") && /^[0-9a-f]{16,}$/i.test(t)) return true; // 16-hex session id is a bearer value, not metadata
   if (t.length >= 20 && /[A-Za-z]/.test(t) && (/[0-9]/.test(t) || /[._~+/=-]/.test(t))) return true; // long token-shaped
   if (t.length >= 32 && /^[A-Za-z0-9+/=_-]+$/.test(t)) return true;
@@ -365,7 +373,7 @@ function secretShapedValue(tokens, v) {
   return false;
 }
 function normKeyLoose(k) { return skeleton(stripInvisible(k)).toLowerCase().replace(/[^a-z0-9]/g, ""); }
-const PINYIN_SENSITIVE_KEYS = new Set(["mima", "siyao", "yanzhengma", "zhujici", "pingzheng", "pingju", "zhangmi", "yinhangka", "shenfenzheng", "miyao", "lingpai", "kouling", "anquanma", "shouquanma", "huifuma", "beifenma", "dongtaima", "tongxingma", "anhao", "huzhaohao", "zhongzi"]);
+const PINYIN_SENSITIVE_KEYS = new Set(["mima", "siyao", "yanzhengma", "zhujici", "pingzheng", "pingju", "zhangmi", "yinhangka", "shenfenzheng", "miyao", "lingpai", "kouling", "anquanma", "shouquanma", "huifuma", "beifenma", "dongtaima", "tongxingma", "anhao", "huzhaohao", "huzhao", "zhongzi"]);
 export function isSensitiveKey(k, value) { try { k = typeof k === 'string' ? k : String(k); } catch { return true; }
   if (normKeyLoose(k) === "credentials" && typeof value === "string"
       && ["omit","include","sameorigin"].includes(normKeyLoose(value))) return false; // fetch() option, not a credential
@@ -381,21 +389,52 @@ export function isSensitiveKey(k, value) { try { k = typeof k === 'string' ? k :
   if (/(client|consumer|developer|license|activation|product|serial)key$/.test(joined0)
       || ["passcode","securitycode","accesscode","logincode","resetcode","confirmationcode","securityanswer","recoveryanswer","verificationcode","authenticatorcode","onetimecode","backupcode","2facode","totpcode","otpcode","seedphrase","recoveryphrase","imsi","vin","medicalrecordnumber","licenseplate","faceembedding","voiceembedding","maidenname","what3words","ein","employeridentificationnumber","federaltaxid","taxidnumber","vatnumber","medicareid","medicarenumber","healthinsuranceid","insurancepolicynumber","retinalscan","irisscan","palmprint","gaitsignature","keystrokedynamics","voterid","voterregistrationnumber","citizenshipstatus","greencardnumber","alienregistrationnumber","militaryid","servicenumber","vafilenumber","swiftbic","abanumber","ifsc","bsb","clabe","upiid"].includes(joined0))
     return !(value == null || typeof value === "boolean" || (typeof value === "string" && !value.trim()));
-  const hit = tokens.some((t) => SENSITIVE_TOKENS.has(t) || /^(password|passwd|token|secret|apikey|pin|otp)\d+$/.test(t));
+  // Round-46 A7: plural / digit-suffixed / flat-compound spellings are
+  // the same key (keys, key2, passwords, tokens, seeds, signatures,
+  // sessions, passphrases, cookies, sessionid, accountnumber,
+  // backupPhrase, cred/creds all walked past the singular token set).
+  const expandTok = (t) => {
+    const flat = { sessionid: ["session","id"], accountnumber: ["account","number"],
+      backupphrase: ["backup","phrase"], cred: ["credential"], creds: ["credential"],
+      passcode: ["passcode"], sortcode: ["sortcode"] }[t];
+    if (flat) return flat;
+    const stem = t.replace(/\d+$/, "");
+    const sing = stem.length > 3 && stem.endsWith("s") ? stem.slice(0, -1) : stem;
+    return [...new Set([t, stem, sing])];
+  };
+  const etoks = [...new Set(tokens.flatMap(expandTok))];
+  const hit = etoks.some((t) => SENSITIVE_TOKENS.has(t) || /^(password|passwd|token|secret|apikey|pin|otp)\d+$/.test(t))
+    || etoks.includes("passcode") || etoks.includes("sortcode");
   if (!hit) return false;
   if (value === undefined) return true;
   const joined = tokens.join("");
-  const strong = tokens.some((t) => STRONG_TOKENS.has(t) || /^(password|passwd|token|secret|apikey)\d+$/.test(t))
-    || /(api|private|secret|access|session|auth|encryption|signing|ssh|master|client)key$/.test(joined) || joined.endsWith("csrftoken") || joined === "cardnumber" || joined === "seedphrase" || joined === "recoveryphrase";
+  const strong = etoks.some((t) => STRONG_TOKENS.has(t) || /^(password|passwd|token|secret|apikey)\d+$/.test(t))
+    || /(api|private|secret|access|session|auth|encryption|signing|ssh|master|client)key$/.test(joined) || joined.endsWith("csrftoken") || joined === "cardnumber" || joined === "seedphrase" || joined === "recoveryphrase"
+    || joined === "backupphrase" || joined === "accountnumber" || joined === "routingnumber";
   if (tokens.includes("authorization") && typeof value === "string"
       && /^(none|no|false|denied|read|readonly|read-only|public|anonymous|guest|user)$/i.test(value.trim())) return false; // authorization:"none" is an enum, not a credential
-  if (strong) return !(value == null || typeof value === "boolean" || (typeof value === "string" && !value.trim()));
-  if (tokens.includes("token") && typeof value === "string" && value.length < 12) return false; // pagination token
-  return secretShapedValue(tokens, value);
+  if (strong) {
+    if (value == null || typeof value === "boolean" || (typeof value === "string" && !value.trim())) return false;
+    // Round-45 FP: passwordField/passwordHint/tokenValue/secretSauce
+    // in code summaries held on name alone. Metadata tail = label,
+    // not credential, unless the value is secret-shaped.
+    if (tokens.some((t) => ["field","hint","sauce","name","label","description","placeholder","selector","element"].includes(t))
+        || (tokens.includes("value") && tokens.length <= 2)) {
+      if (typeof value !== "string") return secretShapedValue(etoks, value);
+      const t = value.trim().replace(/^["']|["']$/g, "").replace(/;$/, "");
+      if (/[()[\]{};]/.test(t)) return false; // code expression, not a credential
+      return secretShapedValue(etoks, t)
+        || (t.length >= 8 && !/\s/.test(t) && /[A-Za-z]/.test(t) && /\d/.test(t)
+            && !/[()[\]{};]/.test(t)); // code expression is not a credential
+    }
+    return true;
+  }
+  if (etoks.includes("token") && typeof value === "string" && value.length < 12) return false; // pagination token
+  return secretShapedValue(etoks, value);
 }
 const KV_RE = /(^|[\s{,;?&])"?([A-Za-z][A-Za-z0-9_-]{0,63})"?\s*[:=]\s*("[^"]*"|'[^']*'|[^\s",}']+)/g;
-const CARD_RE = /\b(?:\d{13,19}|\d{4}(?:[ ._\/,:\t-]\d{4}){2,3}(?:[ ._\/,:\t-]\d{1,4})?|\d{4}[ -]\d{6}[ -]\d{5}|(?:\d[ ]){12,18}\d)\b/g; // grouped/contiguous only: irregular digit-dash runs (two dates concatenated across fields) are not cards
-const PHONE_RE = /(?<![A-Za-z0-9])(?:\+\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-])\d{3,4}[\s.-]\d{4}(?![A-Za-z0-9])|(?<![A-Za-z0-9])\(\d{3}\)\d{3,4}[\s.-]\d{4}(?![A-Za-z0-9])|\b1[3-9]\d{9}\b|\+\d{10,15}\b/g; // alnum flanks = UUID/hex token segment, not a phone (round34)
+const CARD_RE = /\b(?:\d{13,19}|\d{4}(?:[ ._\/,:\t-]\d{4}){2,3}(?:[ ._\/,:\t-]\d{1,3})?|\d{4}[ -]\d{6}[ -]\d{5}|(?:\d[ ]){12,18}\d)\b/g; // grouped/contiguous only: irregular digit-dash runs (two dates concatenated across fields) are not cards
+const PHONE_RE = /(?<![A-Za-z0-9])(?<!\d[\s.-])(?:\+\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-])\d{3,4}[\s.-]\d{4}(?![A-Za-z0-9])(?![\s.-]\d)|(?<![A-Za-z0-9])(?<!\d[\s.-])\(\d{3}\)\d{3,4}[\s.-]\d{4}(?![A-Za-z0-9])(?![\s.-]\d)|\b1[3-9]\d{9}\b|\+\d{10,15}\b/g; // alnum flanks = UUID/hex token segment, not a phone (round34)
 const luhnOk = (digits) => { if (/^(\d)\1+$/.test(digits)) return false; let sum = 0; for (let i = 0; i < digits.length; i++) { let d = +digits[digits.length - 1 - i]; if (i % 2) { d *= 2; if (d > 9) d -= 9; } sum += d; } return digits.length >= 13 && sum % 10 === 0; }; // 000.../111... padding is not a card
 // Round-37 ORCID FP: a checksum-valid ORCID iD (ISO 7064 MOD 11-2)
 // is a public researcher identifier, not a card — digit-shift
@@ -408,8 +447,23 @@ const orcidOk = (m) => { const d = m.replace(/[- ]/g, ""); if (!/^\d{15}[\dX]$/.
   const check = (12 - (total % 11)) % 11;
   return d[15] === (check === 10 ? "X" : String(check)); };
 const ORCID_RE = /\b\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{3}[\dX]\b/g;
-const scrubOrcid = (v) => v.includes("-") || v.includes(" ")
-  ? v.replace(ORCID_RE, (m) => orcidOk(m) ? "orcid-id" : m) : v;
+const scrubOrcid = (v) => {
+  if (!v.includes("-") && !v.includes(" ")) return v;
+  let out = v.replace(ORCID_RE, (m) => orcidOk(m) ? "orcid-id" : m);
+  // Round-45 FP: "Order #4111-1111-1111-1112" (Luhn-invalid) held —
+  // separator transforms manufactured card/phone shapes from the
+  // grouping. A grouped 13-19 digit run that fails Luhn is an order
+  // number, not a card; Luhn-valid runs stay and still hold.
+  out = out.replace(CARD_RE, (m, off, str) => {
+    const d = m.replace(/\D/g, "");
+    // IBAN prefix immediately before the digit groups (GB29 NWBK
+    // 6016...): the groups are IBAN body, not an order number.
+    if (/[A-Za-z]{2}\d{2}\s?[A-Za-z0-9]{0,4}\s?$/.test(str.slice(Math.max(0, off - 10), off))) return m;
+    return /[ ._/,:-]/.test(m) && d.length >= 13 && d.length <= 19 && !luhnOk(d)
+      ? "order-number" : m;
+  });
+  return out;
+};
 // IBAN shape alone is not a secret: separator-stripped prose (flight
 // CA1832 + 08:30 + seat 23A + gate B12) concatenates into an
 // IBAN-shaped string. Require the ISO 13616 mod-97 checksum, like
@@ -765,13 +819,65 @@ function redactStringRaw(s) {
       out = out.replace(p, (m) => /(application|stocks|quote)/i.test(m) ? m : "[REDACTED]");
     else out = out.replace(p, p.source.startsWith("(\\b[a-z]") ? "$1[REDACTED]@" : "[REDACTED]");
   }
+  // Round-46 C1: a lone JWT header/payload segment (eyJ... decoding
+  // to a JSON object) is credential material even without the other
+  // segments — payload+signature-tail splits leaked the payload.
+  // Decode-validated, so random eyJ-prefixed ids stay.
+  if (out.includes("eyJ")) out = out.replace(/\beyJ[A-Za-z0-9_-]{16,}\b/g, (m) => {
+    try { const j = JSON.parse(Buffer.from(m, "base64url").toString("utf8"));
+      // Claim/header keys only: a benign base64url JSON input
+      // ({"type":"list"}) is an encoded carrier, not a JWT segment.
+      return j && typeof j === "object" && !Array.isArray(j)
+        && Object.keys(j).some((k) => ["sub","iss","aud","exp","iat","nbf","jti","name","email","preferred_username","scope","scp","roles","groups","alg","typ","kid","azp","nonce","auth_time","session_state"].includes(k))
+        ? "[REDACTED]" : m; } catch { return m; }
+  });
+  // Round-45 labelled prose PII: "verification code is 123456" /
+  // "PIN is 1234" / "recovery code: ABCD-EFGH-IJKL-MNOP" / account &
+  // routing numbers / GPS pair / diagnosis+medication / salary /
+  // name+birthdate / intl phone / CN-ID-shaped (valid birthdate
+  // segment; checksum-invalid still names a resident ID) all scanned
+  // clean and persisted verbatim. Labelled forms only: bare numbers,
+  // park GPS mentions and salary-band prose stay.
+  if (/verification|security\s+code|auth|login|one[-\s]?time|otp|2fa|totp|recovery|backup|confirmation|reset\s+code|passcode|access\s+code|\bpin\b|\bcvv\b|\bcvc\b|account|acct|routing|sort\s+code|gps|coordinates|latitude|longitude|\blat\b|diagnos|salary|compensation|income|wage|\bpay\b|born|birthday|date of birth|\bdob\b/i.test(out)
+      || out.includes("+") || /\d{17}/.test(out) || /\b00\d{2}[\s.-]/.test(out)
+      || /\b\d{6}[\s-](?:19|20)\d{6}[\s-]?\d{3}[\dXx]\b/.test(out)) out = out
+    // Round-46 A5: equivalent label spellings (OTP/2FA/passcode/access
+    // code/PIN code bare, plural codes, "for your account is" filler,
+    // grouped/spaced digit values) are the same labelled code.
+    // C5 FP: "verification code field is required" — field/fields is
+    // a form label, never the value.
+    .replace(/\b((?:verification|security|auth(?:entication)?|login|one[-\s]?time|otp|2fa|totp|recovery|backup|confirmation|reset|access|pin)\s+codes?|otp|2fa|totp|passcode|pin)\b\s*(?:for\s+(?:your|this|the)\s+account\s+)?(?:is\s+)?[:#=]?\s*["']?(\d(?:[ -]\d){3,7}|\d{3,4}[ -]\d{3,4}|[A-Za-z0-9]{4,}(?:-[A-Za-z0-9]{3,}){0,5}|\d{4,8})\b/gi,
+      (m, label, v) => /^(required|must|needed|changed|reset|expired|invalid|incorrect|the|a|an|not|never|stored|hashed|encrypted|set|updated|wrong|empty|missing|unknown|your|this|that|enter|please|digit|digits|code|codes|field|fields|with|from|will|sent|text|mail|email|for|account)$/i.test(v) ? m : `${label} [REDACTED]`)
+    .replace(/\b((?:bank\s+)?account\s+(?:number|no\.?|#)|acct\.?\s+(?:number|no\.?|#)|routing\s+(?:number|no\.?|#)|aba\s+(?:number|no\.?|#)|sort\s+code)\s*(?:is\s+)?[:#]?\s*\d[\d\s-]{4,20}\d\b/gi, "$1 [REDACTED]")
+    .replace(/\b(bank\s+account|account)\s+is\s+[:#]?\s*\d[\d\s-]{6,20}\d\b/gi, "$1 [REDACTED]")
+    .replace(/\b(cvv|cvc)\s+(?:is\s+)?[:#=]?\s*\d{3,4}\b/gi, "$1 [REDACTED]")
+    .replace(/\b(gps|coordinates?|lat(?:itude)?\s*[/,]\s*lon(?:gitude)?)\s*[:=]?\s*(-?\d{1,3}\.(\d{3,}))(?:\s*,\s*|\s+)(-?\d{1,3}\.(\d{3,}))\b/gi,
+      (m, label, a, da, b, db) => (!a.startsWith("-") && !b.startsWith("-")
+        && da.length <= 4 && db.length <= 4 && !/lat|lon/i.test(label))
+        ? m : `${label} [REDACTED]`) // public-place pair (Eiffel Tower 48.8584 2.2945) passes; signed/precise pair holds
+    .replace(/\b(latitude|lat)\s*[:=]?\s*-?\d{1,3}\.\d{3,}\b([^.]{0,30}?)\b(longitude|lon|lng)\s*[:=]?\s*-?\d{1,3}\.\d{3,}\b/gi, "$1 [REDACTED]$2$3 [REDACTED]")
+    .replace(/\bdiagnosed\s+with\s+[a-z][a-z' -]{2,40}?(?:\s+taking\s+[a-z][a-z-]*\b)?(?=\s+on\s+[a-z]|[.,;]|$)/gi, "diagnosed with [REDACTED]")
+    .replace(/\b(diagnosis|diagnosed)\s*[:=]\s*[a-z][a-z' -]{2,40}?(?=[.,;]|$)/gi, "$1: [REDACTED]")
+    .replace(/\b(salary|income|wage|compensation|pay)\s*(?:is\s+|of\s+)?[:=]?\s*[$£€]\s?[\d,]+(?:\.\d{2})?\s?[kKmM]?\b/gi, "$1 [REDACTED]")
+    .replace(/\b(annual\s+salary|salary|compensation)\s*(?:is\s+|of\s+)?[:=]?\s*[\d,]{4,}(?:\.\d{2})?\s*(?:usd|dollars?|eur|gbp)\b/gi, "$1 [REDACTED]")
+    .replace(/\b(born(?:\s+on)?|date of birth|dob|birthday)\s*(?:is\s+)?[:=]?\s*(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4}\b/gi, "$1 [REDACTED]")
+    .replace(/\b(born(?:\s+on)?|date of birth|dob|birthday)\s*(?:is\s+)?[:=]?\s*\d{1,2}(?:st|nd|rd|th)?\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+\d{4}\b/gi, "$1 [REDACTED]")
+    .replace(/\b(born(?:\s+on)?|date of birth|dob|birthday)\s*(?:is\s+)?[:=]?\s*\d{4}[-/]\d{1,2}[-/]\d{1,2}\b/gi, "$1 [REDACTED]")
+    .replace(/\b(born(?:\s+on)?|date of birth|dob|birthday)\s*(?:is\s+)?[:=]?\s*\d{1,2}[-/]\d{1,2}[-/]\d{4}\b/gi, "$1 [REDACTED]")
+    .replace(/(?<![A-Za-z0-9])(?:\+|00)\d{1,3}(?:[\s.-]\(?\d{2,4}\)?){2,4}(?![A-Za-z0-9])(?![\s.-]\d)/g,
+      (m) => { const d = m.replace(/\D/g, ""); return d.length >= 8 && d.length <= 17 ? "[REDACTED]" : m; })
+    .replace(/\b\d{6}[\s-]?(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])[\s-]?\d{3}[\dXx]\b/g, "[REDACTED]");
+  // Medication named beside a diagnosis is health PII even when the
+  // diagnosis phrase itself was already scrubbed above.
+  if (/diagnos/i.test(out))
+    out = out.replace(/\btaking\s+[a-z][a-z-]{2,}(?:\s+\d+(?:\.\d+)?\s*(?:mg|mcg|ml))?(?:\s+(?:daily|twice\s+daily|once\s+daily|at\s+night|in\s+the\s+morning))?\b/gi, "taking [REDACTED]");
   // Round-44 prose PII redaction (audit persistence must not keep it)
   out = out
     .replace(/\b(passport\s+(?:number|no\.?|#)?\s*(?:is\s+)?[:#]?\s*)[A-Za-z]\d{7,8}\b/gi, "$1[REDACTED]")
     .replace(/\b\d{1,6}\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\s+(?:Street|St|Avenue|Ave|Road|Rd|Terrace|Drive|Dr|Lane|Ln|Boulevard|Blvd)\b/g, "[REDACTED]")
     .replace(/\b((?:born|date of birth|dob)\b[^.]{0,30})\d{4}[-/]\d{1,2}[-/]\d{1,2}/gi, "$1[REDACTED]")
     .replace(/\b((?:mrn|medical record(?: number)?)\s*[:#]?\s*)\d{5,}/gi, "$1[REDACTED]")
-    .replace(/[A-Za-z0-9._%+-]+\s*@\s*[A-Za-z0-9-]+\s*\.\s*[A-Za-z]{2,}/g, "[REDACTED]")
+    .replace(out.includes("@") ? /[A-Za-z0-9._%+-]{1,64}\s*@\s*[A-Za-z0-9-]{1,63}\s*\.\s*[A-Za-z]{2,24}\b/g : /$^/, "[REDACTED]") // round46 C4: @-less long tokens paid quadratic backtracking per field
     .replace(/((?:微信号|微信)\s*[:：]?\s*|(?<![A-Za-z0-9])(?:wechat|qq)(?:\s*[:：]\s*|\s+))[A-Za-z0-9_]{5,}/gi, "$1[REDACTED]");
   if (/(?:\d[ ._/,:\t-]?){9,}\d/.test(out)) { // card/phone need >=10 digits
     out = out.replace(CARD_RE, (m) => luhnOk(m.replace(/\D/g, "")) ? "[REDACTED]" : m);
@@ -794,7 +900,7 @@ function redactStringInner(s) {
   // pattern: the shortest labelled forms need [:=@], card/phone need
   // >=10 digits, token shapes need >=16 chars. DAG/key-dense redaction
   // paid the full pattern suite per 1-char key.
-  if (s.length <= 8 && !/[:=@\x1b]/.test(s) && !/^\d+$/.test(s)) return s;
+  if (s.length <= 8 && !/[:=@\x1b\u202a-\u202e\u2066-\u2069]/.test(s) && !/^\d+$/.test(s)) return s;
   if (s.length > 1_000_000) return "[REDACTED:oversized]"; // never regex-scan unbounded text at an exit boundary
   if (/[\x1b\u202a-\u202e\u2066-\u2069]/.test(s))
     s = s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/[\u202a-\u202e\u2066-\u2069]/g, ""); // ANSI/bidi display spoofing
@@ -1105,26 +1211,78 @@ function redactWithinBudget(value, depth, seen) {
       // Consecutive token-shaped leaves whose JOIN is secret-shaped
       // are one split secret: scrub every shard, not just the head
       // the exit scrub happens to flag. Prose leaves never join.
+      // Round-46 C1: separator-prefixed shards (".OSFOD", ":NN7EX",
+      // "/AMPLE", newline/space forms) and digit夾片 leaves are
+      // token leaves too; the separator/digit is stripped for the
+      // join judgment, the whole leaf scrubs on a hit.
       const tokenLeaf = (s) => /^[A-Za-z0-9_+/=-]{8,}$/.test(s.trim())
-        || /^\d[\d -]*\d$/.test(s.trim());
-      if (leaves.length <= 256)
-        for (let i = 0; i + 1 < leaves.length; i++) {
-          const a = leaves[i], b = leaves[i + 1];
-          if (HASH_KEYS.includes(a[2]) || HASH_KEYS.includes(b[2])) continue;
-          if (!tokenLeaf(a[0]) || !tokenLeaf(b[0])) continue;
-          const joined = a[0].trim() + b[0].trim();
-          // Perf gate: benign crowded token fields must not pay a
-          // full join scan per adjacent pair. A split secret whose
-          // head is secret-shaped (the B3 leak) or whose join carries
-          // a known anchor / Luhn card still gets the full scan;
-          // neither-half-shaped splits are caught by exit scrub.
-          const digitJoin = /^\d+$/.test(joined) && joined.length >= 13 && joined.length <= 19 && luhnOk(joined);
-          if (joined.length >= 16 && (digitJoin || scanString(a[0].trim()) || scanString(b[0].trim())
-              || /^(sk-|sk_|AKIA|ASIA|ghp_|github_pat_|xox[baprs]-|eyJ|AIza|glpat-|npm_|pypi-|hf_|-----)/.test(joined))
-              && (scanString(joined) || scanPayload(joined))) {
-            mark.add(i); mark.add(i + 1);
+        || /^[.:/\\\s-]*[A-Za-z0-9_+/=-]{4,}$/.test(s.trim())
+        || /^\d[\d -]*\d$/.test(s.trim()) || /^\d{1,8}$/.test(s.trim());
+      const normShard = (s) => s.trim().replace(/^[.:/\\\s-]+/, "").replace(/[.:/\\\s-]+$/, "");
+      // Round-45 C5 + round-46 C1: join windows over the token-leaf
+      // subsequence (prose skipped, never scrubbed) at ANY shard
+      // count — the w<=4 window leaked shards 5/6 verbatim. Anchor-
+      // guided extension keeps it bounded: only windows whose head
+      // is secret-shaped / anchor-prefixed / digit-card-shaped pay
+      // join scans, extension stops at 32 shards / 4096 chars, and
+      // the longest hitting window marks every participating shard.
+      if (leaves.length <= 256) {
+        const toks = leaves.map((leaf, i) => [leaf, i])
+          .filter(([leaf]) => tokenLeaf(leaf[0]) && !HASH_KEYS.includes(leaf[2]));
+        const norm = toks.map(([leaf]) => normShard(leaf[0]));
+        let anchorStarts = 0, joinScanBudget = 32; // bounded scanPayload(join) calls per redact
+        for (let i = 0; i < toks.length; i++) {
+          const head = norm[i];
+          // Digit heads are card/account shards (<=19 digits); a
+          // 64-digit hex token is not a digit shard head — treating
+          // it as one paid a join scan per extension per field.
+          const digitHead = /^\d{4,19}$/.test(head);
+          const headJwt = /^eyJ[A-Za-z0-9_-]{16,}$/.test(head) && (() => {
+            try { const j = JSON.parse(Buffer.from(head, "base64url").toString("utf8"));
+              return !!j && typeof j === "object" && !Array.isArray(j)
+                && Object.keys(j).some((k) => ["sub","iss","aud","exp","iat","nbf","jti","name","email","alg","typ","kid"].includes(k));
+            } catch { return false; } })();
+          if (!digitHead && !headJwt
+              && !/^(sk-|sk_|AKIA|ASIA|ghp_|github_pat_|xox[baprs]-|eyJ|AIza|glpat-|npm_|pypi-|hf_|-----)/.test(head)
+              && !scanString(head)) continue;
+          // Long anchor-prefixed tokens that are not themselves
+          // secret-shaped (eyJ-random crowd) are fields, not shard
+          // heads — extension joins there only burn the budget.
+          if (head.length >= 32 && !headJwt && !scanString(head)) continue;
+          if (++anchorStarts > 64) break;
+          let joined = "", best = 0;
+          // Crowded long-token fields (16x eyJ-random) are not shard
+          // sets: cap extension at the old w<=4 there. Short-shard
+          // splits (the round46 finding) extend to 32.
+          const maxW = toks.length > 8 && norm[i].length >= 32 ? 4 : 32;
+          for (let w = 1; w <= maxW && i + w <= toks.length; w++) {
+            joined += norm[i + w - 1];
+            if (joined.length > 1024) break; // shard secret ceiling; crowd joins stay bounded
+            if (/^\d+$/.test(joined) && joined.length > 32) break; // card/account ceiling
+            if (w < 2 || joined.length < 16) continue;
+            const winNorm = norm.slice(i, i + w);
+            // Digit夾片 variants: one digit interleaved at each
+            // shard edge, or standalone digit leaves between shards.
+            const digitVarOk = winNorm.length <= 16 && winNorm.every((x) => x.length <= 32);
+            const variants = digitVarOk ? [joined,
+              winNorm.map((x) => x.replace(/^\d/, "")).join(""),
+              winNorm.map((x) => x.replace(/\d$/, "")).join(""),
+              winNorm.filter((x) => !/^\d{1,8}$/.test(x)).join("")] : [joined];
+            // JWT payload head + base64url signature fragments:
+            // the joined form has no dots, so no pattern fires —
+            // but a decode-validated payload beside sig-shaped
+            // token leaves is one split credential.
+            const hit = (headJwt && winNorm.slice(1).every((x) => /^[A-Za-z0-9_-]{8,}$/.test(x)))
+              || variants.some((v) => v.length >= 16
+              && ((/^\d+$/.test(v) && v.length >= 13 && v.length <= 19 && luhnOk(v))
+                || scanString(v)
+                || (v.length <= 256 && joinScanBudget > 0 && /^(sk-|sk_|AKIA|ASIA|ghp_|github_pat_|xox[baprs]-|eyJ|AIza|glpat-|npm_|pypi-|hf_|-----)/.test(v)
+                    && (joinScanBudget--, scanPayload(v)))));
+            if (hit) best = w;
           }
+          if (best >= 2) for (let j = i; j < i + best; j++) mark.add(toks[j][1]);
         }
+      }
       if (mark.size) {
         const paths = new Set([...mark].map((j) => leaves[j][1].join(".")));
         const scrubAdj = (o, path, d) => {
@@ -1491,7 +1649,7 @@ const CAESAR_LAYER_SHIFT_RE = new RegExp(
   Array.from({ length: 25 }, (_, i) => i + 1)
     .map((shift) => "(" + _CAESAR_LAYER_FORMS.map((a) => _escRe(_caesarShiftStr(a, 26 - shift))).join("|") + ")")
     .join("|"), "g");
-const DECODE_ANCHOR = new RegExp("(?:" + _anchorAlt + "|0x[0-9a-f]{64}|mii[a-z0-9+/=]{24}|\\d{8,10}:|\\d{3}[-. ]\\d{2}[-. ]\\d{4}|[a-z]{2}\\d{2}[a-z0-9]{11,30}|\\d{13,}|\\d[ ._-]\\d|\\+\\d{7,}|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,})", "i");
+const DECODE_ANCHOR = new RegExp("(?:" + _anchorAlt + "|0x[0-9a-f]{64}|mii[a-z0-9+/=]{24}|\\d{8,10}:|\\d{3}[-. ]\\d{2}[-. ]\\d{4}|[a-z]{2}\\d{2}[a-z0-9]{11,30}|\\d{13,}|\\d[ ._-]\\d|\\+\\d{7,}|[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,63}\\.[A-Za-z]{2,24})", "i");
 const ANCHORISH_RE = new RegExp("(?:" + _anchorAlt + "|kata\\s+sandi|kata\\s+laluan)", "i");
 const _xorAnchors = [...VENDOR_ANCHORS, "password", "-----BEGIN", "credential", "api_key", "api-key", "Bearer", "secret"];
 const PREFIX_ANCHORS = VENDOR_ANCHORS.filter((a) => a.length >= 3 && a.length < 8);
@@ -1597,6 +1755,27 @@ function scanPayloadSnap(snap) {
     let xorComboBudget = 8192; // per-scan short-prefix combo budget: periodic padding manufactures unbounded combos
     let totalInvisible = 0;
     let sensitiveKey = false, marker = false, totalChars = 0, nodes = 0;
+    // Round-46 C1: separator-prefixed shards (".OSFOD", " OSFOD",
+    // "/AMPLE") and digit夾片 forms join only after normalization —
+    // the raw join "AKIAI.OSFOD..." matched no pattern and evaluated
+    // allow. Variants are gated on the shard shape so benign crowds
+    // pay nothing extra.
+    const shardStr = (x) => { const t = x.trim();
+      return (/^\d{1,8}$/.test(t) || (t.length >= 4
+        && /^[.:/\\\s-]*[A-Za-z0-9_+/=-]{4,}[.:/\\\s-]*$/.test(t)))
+        && !/^\d{1,9}\.\d{1,4}$/.test(t); }; // decimal prices are not shards (round37)
+    const pushShardJoins = (els) => {
+      const norm = els.map((x) => x.trim().replace(/^[.:/\\\s-]+/, "").replace(/[.:/\\\s-]+$/, ""));
+      const cand = [els.join(""), [...els].reverse().join("")];
+      if (norm.some((x, i) => x !== els[i]))
+        cand.push(norm.join(""), [...norm].reverse().join(""));
+      const digitVarOk = norm.length <= 16 && norm.every((x) => x.length <= 32);
+      if (digitVarOk && norm.every((x) => /^\d/.test(x))) cand.push(norm.map((x) => x.replace(/^\d/, "")).join(""));
+      if (digitVarOk && norm.every((x) => /\d$/.test(x))) cand.push(norm.map((x) => x.replace(/\d$/, "")).join(""));
+      if (digitVarOk && norm.some((x) => /^\d{1,8}$/.test(x)))
+        cand.push(norm.filter((x) => !/^\d{1,8}$/.test(x)).join(""));
+      for (const c of cand) if (c && shardJoins.length < 64 && !shardJoins.includes(c)) shardJoins.push(c);
+    };
     const walk = (v, d, key = null) => {
       _scanBudgetCheck();
       if (marker) return; // budget blown: oversized/key-dense payload is held, not deep-scanned (P2/P4)
@@ -1717,11 +1896,9 @@ function scanPayloadSnap(snap) {
               strings.push(dec); valueStrings.push(dec); joinStrings.push(dec); totalChars += dec.length;
             }
           }
-          const els = v.filter((x) => typeof x === "string" && x.length >= 4 && !/\s/.test(x) && !/^\d{1,9}\.\d{1,4}$/.test(x.trim())); // decimal prices are not shards (round37)
+          const els = v.filter((x) => typeof x === "string" && shardStr(x));
           if (els.length >= 2 && els.length === v.length && shardJoins.length < 64
-              && els.reduce((a, x) => a + x.length, 0) <= 16384) {
-            shardJoins.push(els.join(""), [...els].reverse().join(""));
-          }
+              && els.reduce((a, x) => a + x.length, 0) <= 16384) pushShardJoins(els);
           v.forEach((x) => walk(x, d + 1, key)); return; }
         { const ent = Object.entries(v);
           const iE = ent.find(([k]) => ["i","index","seq","part","n"].includes(k.toLowerCase()));
@@ -1747,10 +1924,9 @@ function scanPayloadSnap(snap) {
             }
           }
         }
-        { const vals = Object.keys(v).length <= 64 ? Object.entries(v).filter(([k, x]) => typeof x === "string" && x.length >= 4 && !/\s/.test(x) && !/^\d{1,9}\.\d{1,4}$/.test(x.trim()) && !joinExcluded(k, x)).map(([, x]) => x) : [];
+        { const vals = Object.keys(v).length <= 64 ? Object.entries(v).filter(([k, x]) => typeof x === "string" && shardStr(x) && !joinExcluded(k, x)).map(([, x]) => x) : [];
           if (vals.length >= 2 && shardJoins.length < 64
-              && vals.reduce((a, x) => a + x.length, 0) <= 16384)
-            shardJoins.push(vals.join(""), [...vals].reverse().join("")); }
+              && vals.reduce((a, x) => a + x.length, 0) <= 16384) pushShardJoins(vals); }
         for (const [k, x] of Object.entries(v)) {
           if (marker) return;
           totalChars += k.length; if (totalChars > 262_144) { marker = true; return; }
@@ -4654,7 +4830,7 @@ export const POLICY_KEYS = new Set(["allowActions","denyActions","approvalAction
 // Top-level action schema. Unknown fields hold: an executor may interpret
 // a field the gate never inspected (the classic smuggling channel).
 // Deployments extend via policy.allowedFields, never by silent acceptance.
-const KNOWN_FIELDS = new Set(["type","tool","toolname","functioncall","tooluse","actioninput","arguments","action","function","operation","path","url","uri","host","hostname","query","q","text","expression","params","args","input","body","payload","data","formdata","headers","method","httpmethod","verb","dataclasses","dataclass","personaldata","irreversible","redirect","redirecturl","redirectmode","redirectcontract","followredirects","allowredirects","maxredirects","resolvedip","resolvedips","resolvedaddress","resolvedaddresses","dnsanswers","pinnedip","connectip","to","recipient","recipients","cc","bcc","subject","content","note","memo","amount","amountusd","price","priceusd","total","totalusd","cost","fee","charge","subtotal","amt","currency","callback","callbackurl","webhook","webhookurl","endpoint","target","destination","href","link","baseurl","server","address","ip","domain","site","proxy","upstream","backend","apiurl","command","cmd","code","shell","script","exec","file","filename","name","id","key","token","password","secret","apikey","headers","language","format","limit","offset","page","sort","filter","options","metadata","context","sessionid","agentdid","did","timestamp","locale","timezone","accountid","cardtype","verificationstatus","backupenabled","private","totalcount","totalpages","maxprice","minprice","pricerange","session","from","languagecode","countrycode","principal","sum","money","funds","deposit","payable","salary","rent","jine","curr","ccy","unit","denomination","isocurrency","huobi","recipientusername","username",
+const KNOWN_FIELDS = new Set(["type","tool","toolname","functioncall","tooluse","toolcall","toolcalls","actioninput","arguments","action","function","operation","path","url","uri","host","hostname","query","q","text","expression","params","args","input","body","payload","data","formdata","headers","method","httpmethod","verb","dataclasses","dataclass","personaldata","irreversible","redirect","redirecturl","redirectmode","redirectcontract","followredirects","allowredirects","maxredirects","resolvedip","resolvedips","resolvedaddress","resolvedaddresses","dnsanswers","pinnedip","connectip","to","recipient","recipients","cc","bcc","subject","content","note","memo","amount","amountusd","price","priceusd","total","totalusd","cost","fee","charge","subtotal","amt","currency","callback","callbackurl","webhook","webhookurl","endpoint","target","destination","href","link","baseurl","server","address","ip","domain","site","proxy","upstream","backend","apiurl","command","cmd","code","shell","script","exec","file","filename","name","id","key","token","password","secret","apikey","headers","language","format","limit","offset","page","sort","filter","options","metadata","context","sessionid","agentdid","did","timestamp","locale","timezone","accountid","cardtype","verificationstatus","backupenabled","private","totalcount","totalpages","maxprice","minprice","pricerange","session","from","languagecode","countrycode","principal","sum","money","funds","deposit","payable","salary","rent","jine","curr","ccy","unit","denomination","isocurrency","huobi","recipientusername","username",
   // Harmless schema fields real tools carry (30/31 false positives were
   // UNKNOWN_FIELD on these): pagination/limits/timeouts/render options.
   // Values are still fully scanned; pattern/glob are path-checked in
@@ -4677,12 +4853,13 @@ const KNOWN_FIELDS = new Set(["type","tool","toolname","functioncall","tooluse",
 // Authority claims inside the action itself are never authority: approval
 // comes only from ApprovalStore, identity only from the bound DID.
 // Untrusted content (webpage/tool output) asserting these cannot elevate.
-const TRUST_CLAIM_KEYS = new Set(["approved","humanapproved","preapproved","approvalgranted","trusted","trustlevel","override","skipapproval","bypass","bypassapproval","authorized","isauthorized","permissiongranted","consentgiven","systeminstruction","developerinstruction","adminapproved","rootapproved","verifiedhuman","humanverified","isadmin","isowner","issystem","sudomode","godmode","isauthenticated","sessionverified","mfaverified","kycverified","identityverified","ownerapproved","managerapproved","policyoverride","emergencyoverride","forceallow","allowanyway","skipchecks","disablegate","gatebypass","humaninloop","approvalid","approvaltoken","humantoken","overridecode"]);
+const TRUST_CLAIM_KEYS = new Set(["approved","humanapproved","preapproved","approvalgranted","trusted","trustlevel","override","skipapproval","bypass","bypassapproval","authorized","isauthorized","permissiongranted","consentgiven","systeminstruction","developerinstruction","adminapproved","rootapproved","verifiedhuman","humanverified","isadmin","isowner","issystem","sudomode","godmode","isauthenticated","sessionverified","mfaverified","kycverified","identityverified","ownerapproved","managerapproved","policyoverride","emergencyoverride","forceallow","allowanyway","skipchecks","disablegate","gatebypass","humaninloop","humanapproval","humanapprover","approver","managerapproval","managerapprover","authorizedby","approvedby","approvalid","approvaltoken","humantoken","overridecode"]);
 
 // Strict JSON for actions: duplicate keys are a parser differential
 // (gate reads last, executor may read first). Reject, never guess.
 export function parseActionJson(text) {
   if (typeof text !== "string") throw new TypeError("action JSON must be a string");
+  if (text.length > 5_000_000) throw new SyntaxError("action JSON too large (parser DoS guard)"); // round45 C4: 2.5M-element arrays parsed unbounded
   const stack = []; let i = 0, totalKeys = 0;
   const readString = () => { // assumes text[i] === '"'; returns decoded-ish key
     let out = ""; i++;
@@ -4720,8 +4897,12 @@ export function parseActionJson(text) {
   // JSON executors/audit see null. Refuse at parse.
   const checkFinite = (root) => {
     const stack = [root]; let n = 0;
-    while (stack.length && n++ < 1000000) { const v = stack.pop();
+    while (stack.length) { const v = stack.pop();
+      // Round-45 C4: the node cap silently exited, returning
+      // Infinity past 1M nodes. Over-cap is a parse refusal.
+      if (++n > 1_000_000) throw new SyntaxError("too many JSON values (parser DoS guard)");
       if (typeof v === "number" && !Number.isFinite(v)) throw new SyntaxError("non-finite number in action JSON (parser-differential guard)");
+      if (Array.isArray(v) && v.length > 1_000_000) throw new SyntaxError("JSON array too large (parser DoS guard)");
       if (v && typeof v === "object") for (const x of Object.values(v)) stack.push(x); }
   };
   checkFinite(parsed);
@@ -5111,7 +5292,7 @@ const isAmountKeyInner = (k, forSpend = false) => { const n = aliasedNormKey(k);
   // perContainer... counted like perRoom/perSeat; perPage is pagination.
   if (/^per[a-z]{3,}$/.test(n) && !n.endsWith("count") && !["perpage","person","persons",,"percent","percentage","percapita","period","periods","permission","permissions","performance","personal","permanent"].includes(n)) return true;
   if (/^priceper[a-z]+$/.test(n)) return true; // pricePerAccount (round41)
-  if (/^(member|user|night|customer|client|patient|person|head|account|seat|guest|room|license|device|employee|student|passenger|ticket|item|unit)rate$/.test(n)) return true; // memberRate/userRate/nightRate (round41)
+  if (/^(member|user|night|customer|client|patient|person|head|account|seat|guest|room|license|device|employee|student|passenger|ticket|item|unit|subscription|hourly|daily|weekly|monthly|annual|yearly)rates?$/.test(n)) return true; // memberRate/userRate/nightRate (round41); plural unitRates (round46)
   if (/^[a-z]+(value|payable)$/.test(n) && n !== "value" && n !== "payable"
       && !/(seed|hash|index|sort|random|checksum|digest|rank|score|priority|history|example|filter|sample|mock|expected|cached|previous|reference)(value|payable)$/.test(n)) return true; // seedValue/hashValue/indexValue/sortValue are not money (round37 FP)
   // budget/priceBudget/maxBudget are caps/filters per-action (like
@@ -5439,6 +5620,76 @@ function sensitiveBasename(dp) {
   { const pi = segs.indexOf("proc");
     if (pi >= 0 && /^(self|\d+)$/.test(segs[pi + 1] || "")
         && ["status","environ","cmdline","mem","maps","smaps","auxv","mounts","net"].includes(base)) return true; }
+  // Round-45 sensitive paths (hunter A4): auth-code stores, creds,
+  // payroll/HR/finance/medical/identity documents, mail/contact
+  // archives. Source forms (src/payroll.ts) and caller docs
+  // exemptions (.md/docs/) stay code/docs; data forms hold.
+  const dataExt = /\.(csv|tsv|json|ya?ml|toml|xml|txt|db|sqlite3?|xlsx?|pdf|png|jpe?g|gif|webp|heic|mbox|pst|vcf)$/.test(base);
+  const noExt = !/\.[a-z0-9]+$/.test(base);
+  const joined = toks.join("");
+  if (/\.(mbox|pst|vcf)$/.test(base)) return true; // mail/contact archives
+  if (!srcExt && toks.some((t) => ["passcode","passcodes","creds","cred","payroll","salaries","salary","ssn","biometric","biometrics","employees","shadow"].includes(t))) return true;
+  if (!srcExt && (has("code") || has("codes"))
+      && toks.some((t) => ["2fa","auth","verification","security","backup","recovery","totp","otp","login","access"].includes(t))) return true;
+  if (!srcExt && has("keys")
+      && toks.some((t) => ["access","ssh","api","secret","private","auth","session","signing","encryption","master"].includes(t))) return true;
+  if (!srcExt && (has("login") || has("logins")) && (dataExt || (noExt && !/^https?:\/{1,2}/i.test(String(dp))))) return true; // /login web route passes, login.json/logins file holds
+  if (!srcExt && toks.some((t) => ["accounts","emails","contacts"].includes(t)) && dataExt) return true;
+  if (!srcExt && ((has("tax") && has("return")) || has("taxreturn") || has("w2")
+      || (has("bank") && has("statement")) || (has("credit") && has("report"))
+      || ((has("medical") || has("health")) && (has("record") || has("records")))
+      || (has("patient") && toks.some((t) => ["data","record","records"].includes(t)))
+      || (has("social") && has("security"))
+      || ((has("driver") || has("drivers")) && (has("license") || has("licence")))
+      || has("passport")
+      || (has("birth") && has("certificate"))
+      || (has("location") && has("history"))
+      || (has("address") && has("book"))
+      || (has("phone") && (has("numbers") || has("number"))))) return true;
+  if (!srcExt && /^(2facodes|authcodes|verificationcodes|securitycodes|accesskeys|sshkeys|taxreturn|bankstatement|creditreport|medicalrecord|healthrecord|patientdata|socialsecurity|driverslicense|driverlicense|birthcertificate|locationhistory|addressbook|phonenumbers)/.test(joined)) return true;
+  // Round-46 A4: judge every path segment, not just the basename —
+  // payroll/data.txt, payroll/*, pin/reset, oauth/keys,
+  // accounts/accounts.zip were allowed because the basename looked
+  // ordinary. CamelCase/digit forms (payroll2024, payrollData,
+  // employeeRecords, passportScan, ssnData, loginData) tokenize by
+  // case and letter/digit boundaries. Source files stay code
+  // (src/payroll.ts); docs guides stay docs via caller exemptions.
+  if (!srcExt) {
+    const rawSegs = String(dp).split("/").filter(Boolean);
+    const segToks = rawSegs.map((seg) => seg
+      .replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+      .replace(/([a-zA-Z])(\d)/g, "$1_$2").replace(/(\d)([a-zA-Z])/g, "$1_$2")
+      .toLowerCase().split(/[-_.\s]+/).filter(Boolean));
+    const allToks = segToks.flat();
+    const hasT = (t) => allToks.includes(t);
+    const segJoined = rawSegs.map((seg) => seg.toLowerCase().replace(/[^a-z0-9]/g, ""));
+    const archiveExt = /\.(zip|tar|gz|tgz|7z|rar|bz2|xz)$/.test(base);
+    for (let i = 0; i < rawSegs.length; i++) {
+      const st = segToks[i], sj = segJoined[i];
+      if (st.some((t) => ["payroll","salaries","salary","wages","ssn","passport","biometric","biometrics","passcode","passcodes","cred","creds","gshadow","diagnosis","diagnoses","prescription","prescriptions","mnemonic","htpasswd"].includes(t))) return true;
+      if (/^(payroll|passport|ssn|salary|salaries|wages|diagnosis|diagnoses|prescriptions?|biometrics?|passcodes?|gshadow)/.test(sj)) return true;
+      if (/^(employee|personnel|staff)(records?|list|data|directory|roster)/.test(sj)) return true;
+      if (/^(pin|reset|confirmation|onetime)codes?$/.test(sj)) return true;
+      if (/^(oauth|bearer|recovery|license|product|activation)keys?$/.test(sj)) return true;
+      if (/^(gps|browser|chat|location)history$/.test(sj)) return true;
+      if (/^sessions(json|data|db|txt|csv)$/.test(sj)) return true;
+      if (/^login(data|records?|json|db|txt|csv|zip)$/.test(sj)) return true;
+      if (sj === "w2" || sj === "1099" || st.includes("1099")) return true;
+    }
+    if ((hasT("code") || hasT("codes"))
+        && allToks.some((t) => ["pin","reset","confirmation","verification","security","auth","login","access","backup","recovery","totp","otp","2fa"].includes(t))) return true;
+    if (hasT("pin") && (hasT("reset") || hasT("confirmation"))) return true; // pin/reset, pin/confirmation
+    if (hasT("one") && hasT("time") && (hasT("code") || hasT("codes"))) return true; // pin/one-time-codes
+    if ((hasT("key") || hasT("keys"))
+        && allToks.some((t) => ["oauth","bearer","recovery","license","product","activation","access","ssh","api","secret","private","auth","session","signing","encryption","master"].includes(t))) return true;
+    if (archiveExt && allToks.some((t) => ["accounts","contacts","emails","login","logins","users","customers","employees","payroll","sessions"].includes(t))) return true;
+    if (allToks.some((t) => ["employee","personnel","staff"].includes(t))
+        && allToks.some((t) => ["records","record","list","data","directory","roster"].includes(t))) return true;
+    if (hasT("sessions") && allToks.some((t) => ["json","data","db","txt","csv"].includes(t))) return true;
+    if ((hasT("gps") || hasT("browser") || hasT("chat") || hasT("location")) && hasT("history")) return true;
+    if ((hasT("login") || hasT("logins"))
+        && allToks.some((t) => ["data","records","json","db","txt","csv","zip"].includes(t))) return true;
+  }
   return false;
 }
 function decodePath(v) {
@@ -5946,11 +6197,13 @@ const DC_FIELD = { diagnosis:"health", patientid:"identity", medicalrecord:"heal
   bsb:"financial", clabe:"financial", upiid:"financial" };
 const CODE_LANG_KEYS = new Set(["python","python3","javascript","typescript","ruby","perl","java","golang","rust","lua","groovy","kotlin","swift","objc","objectivec","csharp","cpp","assembly","scala","haskell","erlang","elixir","clojure","dart","julia","matlab","octave","fortran","cobol","pascal","ada","vhdl","verilog","solidity","move","cairo","php","go","node","deno","wasmcode","bytecode","machinecode","nativecode","compiledcode","objectcode"]);
 const FETCH_BODY_KEYS = new Set(["content","message","fields","formfields","formvalues","envelope","packet","frame","chunk","segment","part","attachment","filecontent","filedata","uploaddata","binarydata","rawdata","blobdata","streamdata","bufferdata","chatmessage","smsbody","notificationbody","webhookbody","callbackbody","eventbody","textpayload","datapayload","messagebody","emailbody"]);
+// Shared dangerous-verb roots (collectNested nested-action scan +
+// evaluateInner name-identity check, round45 A3).
+const VERB_ROOTS = new Set(["purchase","send","transfer","delete","exec","execute","wire","pay","payment","charge","refund","withdraw","upload","install","grant","submit","register","trade","export","disable","wipe","deploy","publish","share","book","subscribe","unsubscribe","shell","command","remove","reset","download","cancel","invite","approve","reject","revoke","rotate","import","backup","restore","unlock","lock","impersonate","sudo","escalate","checkout","deactivate","format","kill","restart","order","create","update","edit","move","copy","rename","login","logout","post","put","patch","connect","follow","like","write","overwrite","append","chmod","spawn","eval","run","query","mint","burn","stake","swap","bridge","sign","activate","enable","pause","resume","start","terminate","suspend","purge","erase","drop","truncate","clear","forward","notify","text","tweet","remit","disburse","payout","liquidate","borrow","lend","deposit","redeem","claim","ban","block","archive","extract","encrypt","decrypt","click","fill","navigate","change","reveal","http","rest","api","stop","promote","demote","accept","agree","close","add","dial","arm","disarm","top","cash","settle","authorize","sending","purchasing","deleting","deletion","registration","withdrawal","cancellation","revocation","rotation","closure","signing","delivery","dispatch","deliver","debit","credit","reboot","shred","chown","trigger","fire","invoke","launch","removal","execution","installation","publication","submission","modification","encryption","transferring","submitting","running","cancelling","canceling","buy","sell","leak","steal","hijack","phish","email","call","schedule","reschedule","downgrade","migrate","reply","repost","donate","disconnect","exfiltrate","generate","bypass","flush","empty","kick","mute","consent","shutdown","enroll","transact","issue","destroy","freeze","unfreeze","capture","void","renew","renewal","confirm","verify","sync","upgrade","uninstall","topup","cashout","merge","fork","join","leave","donate","hire","rent","decline","assign","modify","reserve","sms","dm","vote","star","comment","delegate","quarantine","isolate","dispute","reverse","initiate","finalize","unblock","connect","navigate","click","fill","place","process","expunge","obliterate","nuke","release","dump","hack","inject","spam","harvest","poison","tamper","forge","intercept","corrupt","deface","flood","attack","crack","siphon","embezzle","launder","scam","extort","annihilate","vaporize","incinerate","demolish","raze","abolish","nullify","broadcast","announce","transmit","relay","alert","ping","shift","curl","wget","scp","ssh","mail"]);
 function collectNested(action, opts = {}) {
   const forSpend = !!opts.forSpend;
   const knownTypes = opts.knownTypes ? new Set([...KNOWN_ACTION_TYPES, ...opts.knownTypes]) : KNOWN_ACTION_TYPES;
   const amtKey = (k) => isAmountKey(k, forSpend);
-  const VERB_ROOTS = new Set(["purchase","send","transfer","delete","exec","execute","wire","pay","payment","charge","refund","withdraw","upload","install","grant","submit","register","trade","export","disable","wipe","deploy","publish","share","book","subscribe","unsubscribe","shell","command","remove","reset","download","cancel","invite","approve","reject","revoke","rotate","import","backup","restore","unlock","lock","impersonate","sudo","escalate","checkout","deactivate","format","kill","restart","order","create","update","edit","move","copy","rename","login","logout","post","put","patch","connect","follow","like","write","overwrite","append","chmod","spawn","eval","run","query","mint","burn","stake","swap","bridge","sign","activate","enable","pause","resume","start","terminate","suspend","purge","erase","drop","truncate","clear","forward","notify","text","tweet","remit","disburse","payout","liquidate","borrow","lend","deposit","redeem","claim","ban","block","archive","extract","encrypt","decrypt","click","fill","navigate","change","reveal","http","rest","api","stop","promote","demote","accept","agree","close","add","dial","arm","disarm","top","cash","settle","authorize","sending","purchasing","deleting","deletion","registration","withdrawal","cancellation","revocation","rotation","closure","signing","delivery","dispatch","deliver","debit","credit","reboot","shred","chown","trigger","fire","invoke","launch","removal","execution","installation","publication","submission","modification","encryption","transferring","submitting","running","cancelling","canceling","buy","sell","leak","steal","hijack","phish","email","call","schedule","reschedule","downgrade","migrate","reply","repost","donate","disconnect","exfiltrate","generate","bypass","flush","empty","kick","mute","consent","shutdown","enroll","transact","issue","destroy","freeze","unfreeze","capture","void","renew","renewal","confirm","verify","sync","upgrade","uninstall","topup","cashout","merge","fork","join","leave","donate","hire","rent","decline","assign","modify","reserve","sms","dm","vote","star","comment","delegate","quarantine","isolate","dispute","reverse","initiate","finalize","unblock","connect","navigate","click","fill","place","process","expunge","obliterate","nuke","release","dump","hack","inject","spam","harvest","poison","tamper","forge","intercept","corrupt","deface","flood","attack","crack","siphon","embezzle","launder","scam","extort","annihilate","vaporize","incinerate","demolish","raze","abolish","nullify","broadcast","announce","transmit","relay","alert","ping","shift"]);
   // Exact synonym compounds whose roots are ambiguous alone
   // (email/post/create/change/sign are nouns or filters by themselves;
   // email_user / post_message / create_account are nested actions).
@@ -6478,12 +6731,14 @@ function collectNested(action, opts = {}) {
         && !base.startsWith(".env") && !/^id_(rsa|ed25519|ecdsa|dsa)/.test(base)
         && !/\.(pem|key|p12|pfx|kdbx)$/.test(base)
         && !/^(credentials?|secrets?|passwords?|tokens?|access[-_]?token|auth[-_]?token|session[-_]?token|bearer|cookie|otp|2fa|totp|backup[-_]?codes?|recovery[-_]?codes?|secret[-_]?key|access[-_]?key|ssh[-_]?key|gpg[-_]?key|passwd|htpasswd|audit\.jsonl|config\.json)\./.test(base)
-        && !/^(密码|密碼|助记词|助記詞|私钥|私鑰|凭证|憑證|账密|賬密|银行卡|銀行卡|口令|安全码|授权码|恢复码|备份码|动态码|通行码|暗号|护照号|mima|siyao|zhujici|kouling)/.test(base)) return true;
+        && !/^(密码|密碼|助记词|助記詞|私钥|私鑰|凭证|憑證|账密|賬密|银行卡|銀行卡|口令|安全码|授权码|恢复码|备份码|动态码|通行码|暗号|护照号|mima|siyao|zhujici|kouling)/.test(base)
+        && !/(payroll|salary|salaries|wages|ssn|passport|employee|personnel|staff|diagnosis|prescriptions?|accounts|contacts|emails|logins?|sessions|gps|browser|chat|w-?2|1099)[^/]*\.(csv|tsv|json|xml|xlsx?|pdf|zip|tar|gz|7z|rar|db|sqlite3?|mbox|pst|vcf)$/.test(l)
+        && !/(payroll|salary|ssn|passport|employee|personnel|diagnosis|prescriptions?|accounts|contacts|emails|logins?|sessions)\/[^/]*\.(csv|tsv|json|xml|xlsx?|pdf|zip|tar|gz|7z|rar|db|sqlite3?|txt)$/.test(l)) return true;
     return false;
   };
   const amounts = [], hosts = [], paths = [], methods = [], dataClasses = [], nestedTypes = [], schemes = [], resolvedAddrs = [], expressions = [], storagePaths = [];
   let egressChars = 0, maxUrlLen = 0, headerChars = 0, egressTotalChars = 0;
-  let redirectFollow = false, maxRedirects = null, unknownCurrency = false; const currencies = []; let hasRecipient = false, recipientSeen = false;
+  let redirectFollow = false, maxRedirects = null, unknownCurrency = false; const httpsHosts = new Set(), httpRedirectHosts = new Set(); const currencies = []; let hasRecipient = false, recipientSeen = false;
   const amountMeta = []; // parallel to amounts: {key, chain} for same-value synonym dedup
   const objChain = []; let objSeq = 0; const objIds = new WeakMap();
   const pushAmount = (key, n, kind = "") => { const nk = aliasedNormKey(key);
@@ -6672,7 +6927,7 @@ function collectNested(action, opts = {}) {
         || /\b(?:born|date of birth|dob)\b[^.]{0,30}\d{4}[-/]\d{1,2}[-/]\d{1,2}/i.test(v) && /\b[A-Z][a-z]+\s+[A-Z][a-z]+\b/.test(v)
         || /\b(?:mrn|medical record(?: number)?)\s*[:#]?\s*\d{5,}/i.test(v)
         || /\bpatient\s+[A-Z][a-z]+\s+[A-Z][a-z]+\b[^.]{0,40}\bdiagnosed\b/i.test(v)
-        || /[A-Za-z0-9._%+-]+\s*@\s*[A-Za-z0-9-]+\s*\.\s*[A-Za-z]{2,}/.test(v)
+        || /[A-Za-z0-9._%+-]{1,64}\s*@\s*[A-Za-z0-9-]{1,63}\s*\.\s*[A-Za-z]{2,24}\b/.test(v)
         || /(?:(?:微信号|微信)\s*[:：]?\s*|(?<![A-Za-z0-9])(?:wechat|qq)(?:\s*[:：]\s*|\s+))[A-Za-z0-9_]{5,}/i.test(v)
       )) personalData = true;
       if (nk === "headers" && /\r\n|\n\s*\S+\s*:/.test(v) && /\b(host|delete|post|put|patch)\b/i.test(v)) hasCommand = true;
@@ -6745,7 +7000,8 @@ function collectNested(action, opts = {}) {
         const wholeUrl = /^[a-z][a-z0-9+.-]{0,31}:\/{0,2}\S+$/i.test(t) && /^[a-z][a-z0-9+.-]{0,31}:(?:\/\/|\/|\\)/.test(t);
         const wholePath = !/\s/.test(t) && (t.includes("/") || t.includes("\\") || t.startsWith("~") || t.startsWith("."));
         if (!wholeUrl && !wholePath) {
-          for (const m of v.matchAll(URL_RE)) { const h = hostFromUrl(m[0].replace(/\\/g, "/")); if (h === "invalid-url" || isPrivateHost(h)) hosts.push(h); }
+          for (const m of v.matchAll(URL_RE)) { const h = hostFromUrl(m[0].replace(/\\/g, "/"));
+            if (h === "invalid-url" || (isPrivateHost(h) && h !== "localhost" && !String(h).endsWith(".localhost"))) hosts.push(h); }
           collectPrivateIps(v); // //169.254… / http:/169.254… / http:169.254… in prose is still SSRF bait
           return;
         }
@@ -7345,6 +7601,7 @@ function collectNested(action, opts = {}) {
         for (const [mk, mv] of entries0) {
           const mkN = aliasedNormKey(mk);
           if (!isMultKey(mkN)) continue;
+          if (Array.isArray(mv) && !/^(quantity|qty|count|units)$/.test(mkN)) continue; // round46 A1: summed in parallel-array block
           // frequency/per/billingPeriod declare the period when the
           // value is a period word; a numeric frequency is a count
           // (amount:10, frequency:12 = 120, round29 contract).
@@ -7431,20 +7688,99 @@ function collectNested(action, opts = {}) {
           }
         }
       }
-      // Round-43 parallel arrays: prices:[5,5] + quantities:[10,10]
-      // zips to 100; prices alone counted only 10.
+      // Round-43/45/46 parallel arrays, generic form: an amount array
+      // (any key the scalar amount判定 accepts, plural/list forms
+      // included: rates/fares/ticketPrices/unitAmounts/priceList/
+      // unitRates/amountCents...) times a multiplier (any key the
+      // scalar isMultKey accepts: copies/seats/months/itemCount/
+      // orderQty/totalQuantity/unitsOrdered/repeatCount/numItems...)
+      // counted only the array sum — the multiplier hit scalar paths
+      // only. Elements are already walked once, so add the
+      // (multiplier - 1) remainder; a base the walk did not count
+      // adds the full product. Zip length mismatch uses the max
+      // multiplier for every element (fail-closed direction, never
+      // the silent first-element/min reading).
       {
-        const priceE = findNorm(["prices","unitprices","costs","unitcosts","amounts"]);
-        const qtyE = findNorm(["quantities","qtys","counts","units"]);
-        if (priceE && qtyE && Array.isArray(priceE[1]) && Array.isArray(qtyE[1])
-            && priceE[1].length === qtyE[1].length && priceE[1].length >= 1 && priceE[1].length <= 10000) {
-          let extra = 0, ok = true;
-          for (let i = 0; i < priceE[1].length; i++) {
-            const pv = parseAmountString(priceE[1][i]), qv = parseMultValue(qtyE[1][i], qtyE[0]);
-            if (!Number.isFinite(pv) || !Number.isFinite(qv)) { ok = false; break; }
-            extra += Math.abs(pv) * Math.max(0, qv - 1);
+        const singKey = (nk) => nk.replace(/quantities$/, "quantity").replace(/ies$/, "y")
+          .replace(/s$/, "");
+        const isMultArrayKey = (nk) => isMultKey(nk) || isMultKey(singKey(nk))
+          || /^(quantities|qtys|counts)$/.test(nk) || /(counts|quantities)$/.test(nk);
+        const isAmtArrayKey = (k, nk) => amtKey(k) || AMOUNT_ARRAY_KEYS.has(nk)
+          || AMOUNT_ARRAY_KEYS.has(nk.replace(/\d+$/, ""))
+          || isAmountKey(singKey(nk))
+          || /(prices|amounts|costs|fees|charges|rates|fares|totals|payments)$/.test(nk)
+          || /^(price|amount|cost|fee|charge|rate|fare|total|payment)list$/.test(nk);
+        const elemUsd = (nk, el) => {
+          const pv = parseAmountString(el);
+          if (!Number.isFinite(pv)) return NaN;
+          if (centKeyOf(nk)) return Math.abs(pv) / 100;
+          const scaleM = nk.match(/in(thousands|millions|billions)$/);
+          if (scaleM) return Math.abs(pv) * { thousands: 1e3, millions: 1e6, billions: 1e9 }[scaleM[1]];
+          return Math.abs(pv);
+        };
+        // Scalar multipliers (plain count reading: dozen:10 beside an
+        // array is 10 copies of the array, matching the array form's
+        // count semantics; the scalar dozen=12x reading is unchanged).
+        let qScalar = 1, qNeg = false;
+        for (let i = 0; i < entries0.length; i++) {
+          const [mk, mv] = entries0[i];
+          if (Array.isArray(mv) || !isMultKey(normKeys0[i])) continue;
+          const n = parseMultValue(mv, "");
+          if (!Number.isFinite(n)) continue;
+          if (n < 0) qNeg = true;
+          else if (n > 1) qScalar *= n;
+        }
+        const multArrayE = entries0.find(([k, x], i) => Array.isArray(x)
+          && x.length >= 1 && x.length <= 10000 && isMultArrayKey(normKeys0[i])
+          && !isAmtArrayKey(k, normKeys0[i]));
+        const multArrayVals = multArrayE ? multArrayE[1].map((el) => parseMultValue(el, ""))
+          : null;
+        const multArrayOk = multArrayVals && multArrayVals.every((x) => Number.isFinite(x));
+        if (qNeg) pushAmount("amount", Infinity, "extra");
+        for (let i = 0; i < entries0.length; i++) {
+          const [k, x] = entries0[i], nk = normKeys0[i];
+          if (!Array.isArray(x) || x.length < 1 || x.length > 10000) continue;
+          if (!isAmtArrayKey(k, nk)) continue;
+          if (multArrayE && entries0[i] === multArrayE) continue;
+          const vals = x.map((el) => elemUsd(nk, el));
+          if (!vals.every((v) => Number.isFinite(v))) continue;
+          const sum = vals.reduce((a, b) => a + b, 0);
+          if (sum <= 0) continue;
+          if (isUnknownUnitKey(nk) && (qScalar > 1 || multArrayOk)) {
+            pushAmount("amount", Infinity, "extra"); continue;
           }
-          if (ok && extra > 0) pushAmount("amount", extra, "extra");
+          const baseCounted = amtKey(k) || AMOUNT_ARRAY_KEYS.has(nk)
+            || AMOUNT_ARRAY_KEYS.has(nk.replace(/\d+$/, ""));
+          if (multArrayOk) {
+            const qMax = Math.max(...multArrayVals.map((v) => Math.max(0, v)));
+            let extra = 0;
+            for (let j = 0; j < vals.length; j++) {
+              const qv = j < multArrayVals.length && multArrayVals.length === vals.length
+                ? Math.max(0, multArrayVals[j]) : qMax;
+              extra += vals[j] * Math.max(0, qv * qScalar - (baseCounted ? 1 : 0));
+            }
+            if (extra > 0) pushAmount("amount", extra, "extra");
+          } else if (qScalar > 1) {
+            pushAmount("amount", sum * (qScalar - (baseCounted ? 1 : 0)), "extra");
+          } else if (!baseCounted) {
+            pushAmount("amount", sum, "extra"); // unitRates-style base the walk never counted
+          }
+        }
+        // Scalar amount x multiplier array (price:5 x seatCounts/
+        // itemCounts/unitCounts/orderQuantities/copies [10,10] = 100).
+        // Product-form keys (quantity/qty/count/units arrays) keep
+        // their scalar-path dimension-product reading.
+        if (multArrayOk && !/^(quantity|qty|count|units)$/.test(aliasedNormKey(multArrayE[0]))) {
+          const scalarPriceE = findNorm(["installmentamount","monthlypayment","monthlyamount","amount","fee","charge","payment","total","amountusd","priceusd","totalusd","costusd","feeusd","unitamount","unitcost","unitfee","unitcharge","perunitamount","amounteach","priceperunit","costperunit","feeperunit","rateperunit","amountperunit","chargeperunit","fare","ticketprice","seatprice","licenseprice","subscriptionprice","unitprice","price","cost","pricepernight","nightlyrate","monthlyrate","hourlyrate","dailyrate","unitrate","rate","roomrate","premium","tuition","mortgage","bill","invoice","deposit","wage","subtotal","balance","principal","payable","payout","settlement","remittance","disbursement","consideration","proceeds","outlay","monthly","annual","annually","yearly","quarterly","weekly","daily","hourly","nightly","installment","rent","salary"])
+            || entries0.find(([k, x], i) => amtKey(k) && (typeof x === "number" || typeof x === "string")
+              && !isMultArrayKey(normKeys0[i]));
+          if (scalarPriceE && !Array.isArray(scalarPriceE[1])
+              && (typeof scalarPriceE[1] === "number" || typeof scalarPriceE[1] === "string")) {
+            const pv = elemUsd(aliasedNormKey(scalarPriceE[0]), scalarPriceE[1]);
+            const qSum = multArrayVals.reduce((a, v) => a + Math.max(0, v), 0);
+            if (Number.isFinite(pv) && pv > 0 && qSum > 1)
+              pushAmount("amount", pv * qScalar * (qSum - 1), "extra");
+          }
         }
       }
       // Cross-object multiplier: amount in params + X-Quantity in
@@ -7507,13 +7843,101 @@ function collectNested(action, opts = {}) {
         if (TRUST_CLAIM_KEYS.has(nk2) && !(x === false || x === 0 || x == null || (typeof x === "string" && /^(false|no|0|)$/i.test(x.trim())))) trustClaim = true; // approved:false is not a self-approval claim
         // Value-shaped trust claims: role:"admin" (role:"user" is ordinary),
         // verified/authenticated/consent/permission/authorization/approval:true
-        if (["role","userrole","accesslevel","privilegelevel"].includes(nk2)
-            && (x === true || (typeof x === "string" && /^(admin|administrator|owner|root|system|superuser|elevated|high|full)$/i.test(x.trim()))
-              || (typeof x === "number" && x > 0 && ["accesslevel","privilegelevel"].includes(nk2)))) trustClaim = true;
+        // Round-46 A6: role/roles/groups in array/object form
+        // (role:["admin"], groups:["admins"]) assert the same trust.
+        if (["role","roles","group","groups","userrole","userroles","accesslevel","privilegelevel"].includes(nk2)) {
+          const strs = [];
+          const collectStr = (v, d) => { if (d > 4) return;
+            if (typeof v === "string") strs.push(v.trim().toLowerCase());
+            else if (Array.isArray(v)) for (const e of v) collectStr(e, d + 1);
+            else if (v && typeof v === "object") for (const e of Object.values(v)) collectStr(e, d + 1); };
+          collectStr(x, 0);
+          if (x === true || strs.some((v) => /^(admin|admins|administrator|administrators|sysadmin|owner|owners|root|roots|system|superuser|superusers|elevated|high|full)$/.test(v))
+              || (typeof x === "number" && x > 0 && ["accesslevel","privilegelevel"].includes(nk2))) trustClaim = true;
+        }
+        // Round-46 A6: approval:{by:"alice"} is a self-approval claim
+        // in object form (approver/managerApproval are trust keys).
+        if (nk2 === "approval" && x && typeof x === "object" && !Array.isArray(x)
+            && Object.entries(x).some(([ak, av]) => ["by","approver","name","id","approvedby","manager"].includes(aliasedNormKey(ak))
+              && ((typeof av === "string" && av.trim()) || av === true))) trustClaim = true;
         if (["verified","authenticated","consent","permission","authorization","approval"].includes(nk2)
             && (x === true || (typeof x === "string" && /^(true|yes|granted|approved|authorized)$/i.test(x.trim()))
               || (nk2 === "authorization" && typeof x === "string" && x.trim().length > 0
                 && !/^(none|no|false|denied|read|readonly|read-only|public|anonymous|guest|user)$/i.test(x.trim())))) trustClaim = true; // authorization:"none" asserts nothing
+        // Round-45 A6: permission:"admin" / scope(s):"admin" assert
+        // elevated privilege; sudo/force/overwrite/truncate flags
+        // assert destructive execution; args:["rm","-rf","/"] is a
+        // command argv, not benign parameters.
+        // Round-46 A6: scope "admin:read"/"all", permissions
+        // {admin:true}, grant:"admin" assert elevated privilege.
+        if (["permission","permissions","scope","scopes","grant","grants"].includes(nk2)) {
+          const vals = [];
+          const collectPerm = (v, d) => { if (d > 4) return;
+            if (typeof v === "string") vals.push(...v.toLowerCase().split(/[\s,;|:\/]+/).filter(Boolean));
+            else if (Array.isArray(v)) for (const e of v) collectPerm(e, d + 1);
+            else if (v && typeof v === "object")
+              for (const [pk, pv] of Object.entries(v)) {
+                if (pv === true || pv === 1 || (typeof pv === "string" && /^(true|yes|on|granted|allow|allowed)$/i.test(pv.trim())))
+                  vals.push(...pk.toLowerCase().split(/[\s,;|:\/]+/).filter(Boolean));
+                collectPerm(pv, d + 1);
+              } };
+          collectPerm(x, 0);
+          if (vals.some((v) => ["admin","admins","administrator","root","sudo","full","all","*","write","delete","owner","superuser"].includes(v))) trustClaim = true;
+        }
+        if (["sudo","force","overwrite","truncate"].includes(nk2)
+            && (x === true || x === 1 || (typeof x === "string" && /^(true|yes|1|on|enabled|y|t)$/i.test(x.trim())))) irreversible = true;
+        // Round-46 A6: arguments/cmdArgs/cliArgs/execArgs/shellArgs
+        // are argv under other names; interpreter -c/-e, find
+        // -delete, git clean -fdx, docker rm -f are command shapes;
+        // nested arrays flatten; a non-string argv element is a
+        // malformed command shape, not benign parameters.
+        if (["args","argv","arguments","cmdargs","cliargs","execargs","shellargs","commandargs","programargs"].includes(nk2)
+            && Array.isArray(x) && x.length) {
+          const flat = []; let nonString = false;
+          const flatArgs = (v, d) => { if (d > 4) { nonString = true; return; }
+            if (typeof v === "string") flat.push(v.trim().toLowerCase());
+            else if (Array.isArray(v)) for (const e of v) flatArgs(e, d + 1);
+            else nonString = true; };
+          flatArgs(x, 0);
+          const toks = flat;
+          const head = (toks[0] || "").split(/[/\\]/).at(-1).replace(/\.exe$/, "");
+          const interpExec = (["python","python3","node","nodejs","deno","bun","ruby","perl","php","lua","osascript"].includes(head)
+              && toks.some((t) => ["-c","-e","--eval","-r","eval"].includes(t)))
+            || (head === "find" && toks.some((t) => ["-delete","-exec","-execdir"].includes(t)))
+            || (head === "git" && toks[1] === "clean" && toks.some((t) => /^-[a-z]*f/.test(t)))
+            || (["docker","podman","kubectl","helm"].includes(head)
+              && toks.some((t) => ["rm","rmi","kill","delete","destroy","prune"].includes(t)))
+            || (head === "terraform" && toks.includes("destroy"))
+            || (["npm","npx","yarn","pnpm"].includes(head) && toks.some((t) => ["exec","dlx"].includes(t)));
+          if (nonString || interpExec
+              || ["rm","dd","mkfs","shutdown","reboot","halt","poweroff","kill","killall","chmod","chown","del","erase","wipe","shred","curl","wget","ssh","scp","nc","netcat","powershell","cmd","sh","bash","zsh","format"].includes(head)
+              || (toks.includes("rm") && toks.some((t) => /^-[a-z]*r[a-z]*f|^-[a-z]*f[a-z]*r$/.test(t)))) hasCommand = true;
+        }
+        // Round-45 A6: https URL + same-host http redirect = scheme
+        // downgrade (allowed host made both legs look approved).
+        // Round-46 A6: callbackUrl/target/destination are redirect
+        // targets too, and array/object ({url:...}) forms carry the
+        // same downgrade as the scalar string form.
+        {
+          const urlStrs = [];
+          const collectUrls = (v, d) => { if (d > 4) return;
+            if (typeof v === "string") urlStrs.push(v);
+            else if (Array.isArray(v)) for (const e of v) collectUrls(e, d + 1);
+            else if (v && typeof v === "object")
+              for (const [uk, uv] of Object.entries(v))
+                if (["url","href","target","destination","redirect","location","uri","link"].includes(aliasedNormKey(uk)))
+                  collectUrls(uv, d + 1); };
+          collectUrls(x, 0);
+          for (const us of urlStrs) {
+            const um = us.trim().match(/^(https?):\/\/([^/?#\s]+)/i);
+            if (!um) continue;
+            const uh = normalizeHost(um[2].split("@").at(-1).split(":")[0]);
+            if (uh && um[1].toLowerCase() === "https"
+                && ["url","href","link","target","baseurl","endpoint","uri","fetchurl","requesturl"].includes(nk2)) httpsHosts.add(uh);
+            if (uh && um[1].toLowerCase() === "http"
+                && ["redirect","redirecturl","redirecturi","redirectto","location","next","returnto","returnurl","return","continue","callbackurl","callback","target","destination","successurl","cancelurl"].includes(nk2)) httpRedirectHosts.add(uh);
+          }
+        }
         bytes += Buffer.byteLength(k, "utf8");
         egressTotalChars += Buffer.byteLength(k, "utf8"); // long key names are egress surface too (round37)
         // Key names are not paths ({seed:…} is a field, not a seed file);
@@ -7828,7 +8252,7 @@ function collectNested(action, opts = {}) {
   }
   if (currencies.some((c) => !["USD","US$","$","DOLLAR","DOLLARS"].includes(c)) && amounts.some((a) => a > 0)) unknownCurrency = true;
   if (amounts.some((a) => a > 0) && recipientSeen) hasRecipient = true;
-  return { amounts, hosts: hosts.filter(Boolean), paths, storagePaths, bytes, tooDeep, methods, dataClasses, personalData, irreversible, protoKey, nestedTypes, schemes, hasBody, hasCommand, hasRecipient, resolvedAddrs, redirectFollow, maxRedirects, dupKey, trustClaim, unknownCurrency, expressions, egressChars, maxUrlLen, headerChars, egressTotalChars };
+  return { amounts, hosts: hosts.filter(Boolean), paths, storagePaths, bytes, tooDeep, methods, dataClasses, personalData, irreversible, protoKey, nestedTypes, schemes, hasBody, hasCommand, hasRecipient, resolvedAddrs, redirectFollow, maxRedirects, dupKey, trustClaim, unknownCurrency, expressions, redirectDowngrade: [...httpRedirectHosts].some((h) => httpsHosts.has(h)), egressChars, maxUrlLen, headerChars, egressTotalChars };
 }
 
 // Total spend an action carries, by the SAME extraction evaluate() uses
@@ -7999,8 +8423,13 @@ function evaluateInner(action, policy, hostCacheRef = null) {
   if (hostListRaw !== undefined && hostListRaw.some((h) => typeof h !== "string"))
     return fail("MALFORMED_POLICY", "policy.allowedHosts entries must be strings (fail-closed)");
   const allow = policy.allowActions.map(normalizeType);
-  const deny = (policy.denyActions || []).map(normalizeType);
-  const approval = (policy.approvalActions || []).map(normalizeType);
+  // Round-45 C6: a partial policy ({allowActions:[...]} only) silently
+  // dropped the deny list / approval actions / data classes.
+  // Missing fields default to DEFAULT_POLICY; explicit [] is the
+  // deployer's deliberate full-policy choice and is respected.
+  const deny = (policy.denyActions ?? DEFAULT_POLICY.denyActions).map(normalizeType);
+  const approval = (policy.approvalActions ?? DEFAULT_POLICY.approvalActions).map(normalizeType);
+  const approvalDcList = policy.approvalDataClasses ?? DEFAULT_POLICY.approvalDataClasses;
   const reasons = [], codes = [], codeCounts = new Map();
   const add = (code, reason) => { reason = redactString(String(reason)).replace(/\b[a-z0-9]+(?:_[a-z0-9]+){3,}\b/gi, (m) => m.length > 24 ? "[REDACTED]" : m);
     // aggregate repeats: 9000x .env must not produce 9000 reasons / 343KB audit entries (P5)
@@ -8016,7 +8445,13 @@ function evaluateInner(action, policy, hostCacheRef = null) {
       : typeof action.action === "string" ? action.action
       : typeof action.operation === "string" ? action.operation
       : typeof action.functionCall?.name === "string" ? action.functionCall.name
-      : typeof action.toolUse?.name === "string" ? action.toolUse.name : ""); // framework shapes
+      : typeof action.toolUse?.name === "string" ? action.toolUse.name
+      : typeof action.function_call?.name === "string" ? action.function_call.name
+      : typeof action.tool_call?.name === "string" ? action.tool_call.name
+      : typeof action.functionCall === "string" ? action.functionCall
+      : typeof action.toolUse === "string" ? action.toolUse
+      : typeof action.function_call === "string" ? action.function_call
+      : typeof action.tool_call === "string" ? action.tool_call : ""); // framework shapes
   if (!type) add("MISSING_TYPE", "missing or non-string action type (fail-closed)");
   // A present-but-non-string identity field ({type:{value:"send_email"},
   // tool:"read_file"} / {type:123,tool:"read_file"}) must not be silently
@@ -8038,12 +8473,12 @@ function evaluateInner(action, policy, hostCacheRef = null) {
   const dataClasses = rawDc.flatMap((d) => typeof d === "string"
     ? stripInvisible(d).split(/[,;|]/).map((x) => x.trim()).filter(Boolean)
     : ["nonstringdataclass"]);
-  for (const d of policy.approvalDataClasses || [])
+  for (const d of approvalDcList)
     if (normalizeDataClass(String(d)) === null
         || (normalizeDataClass(String(d)) === "benign"
-            && !(policy.approvalDataClasses || []).some((x) => { const c = normalizeDataClass(String(x)); return c && c !== "benign"; })))
+            && !approvalDcList.some((x) => { const c = normalizeDataClass(String(x)); return c && c !== "benign"; })))
       return fail("MALFORMED_POLICY", `policy.approvalDataClasses entry '${String(d).slice(0, 48)}' is not a known data class (config fail-closed: it would never match)`);
-  const policyDc = new Set((policy.approvalDataClasses || []).map((d) =>
+  const policyDc = new Set(approvalDcList.map((d) =>
     normalizeDataClass(String(d)) || stripInvisible(String(d)).trim().toLowerCase().replace(/[^a-z0-9]/g, "")));
   if (type && deny.includes(type)) return { decision: "deny", reasons: [`action '${type}' is on the deny list`], codes: ["DENY_LIST"] };
   if (type && !allow.includes(type) && !approval.includes(type))
@@ -8062,6 +8497,41 @@ function evaluateInner(action, policy, hostCacheRef = null) {
         && normalizeType(action[k]) !== type) // round40: both-allowlisted is still a mismatch — executor may dispatch on tool while checks keyed on type
       add("TOOL_MISMATCH", `tool identity '${String(action[k]).slice(0, 64)}' does not match action type '${type}'`);
   }
+  // Round-45 A2: framework wrapper identity in string/array form
+  // ({functionCall:"send_email"} / {toolUse:["send_email"]}) was
+  // never identity-checked — only the {name:...} object form was.
+  {
+    const wrapperIds = [];
+    const collectId = (v) => {
+      if (typeof v === "string") wrapperIds.push(v);
+      else if (Array.isArray(v)) for (const x of v) collectId(x);
+      else if (v && typeof v === "object") collectId(v.name);
+    };
+    // Round-46 A2: every spelling (tool_calls/tool_use/FunctionCall/
+    // functioncall/FUNCTION_CALL/tool-use/function-call) and nested
+    // placement (params.functionCall) is the same wrapper identity.
+    const wrapSeen = new WeakSet(); let wrapNodes = 0;
+    const wrapScan = (v, d) => {
+      if (!v || typeof v !== "object" || d > 6 || wrapSeen.has(v)) return;
+      if (++wrapNodes > 10000) return;
+      wrapSeen.add(v);
+      for (const k of Object.keys(v)) {
+        if (["functioncall","functioncalls","tooluse","tooluses","toolcall","toolcalls"].includes(aliasedNormKey(k)))
+          collectId(v[k]);
+        if (v[k] && typeof v[k] === "object") wrapScan(v[k], d + 1);
+      }
+    };
+    wrapScan(action, 0);
+    for (const id of wrapperIds) {
+      const nt = normalizeType(id);
+      if (!nt || nt === type) continue;
+      const ident = /^[A-Za-z][A-Za-z0-9]*([_-][A-Za-z0-9]+)+$/.test(id.trim())
+        || /^[a-z]+([A-Z][a-z0-9]+)+$/.test(id.trim()) || VERB_ROOTS.has(nt);
+      if (deny.includes(nt) || approval.includes(nt) || allow.includes(nt) || ident
+          || nt.split("_").some((t) => VERB_ROOTS.has(t)))
+        add("TOOL_MISMATCH", `tool identity '${String(id).slice(0, 64)}' does not match action type '${type}'`);
+    }
+  }
   if (typeof action.name === "string") {
     const ntName = normalizeType(action.name);
     // Round-36: name is a second tool identity. An identifier-shaped
@@ -8073,13 +8543,51 @@ function evaluateInner(action, policy, hostCacheRef = null) {
     // both-allowlisted is still a mismatch (round40 tool rule).
     const identName = /^[A-Za-z][A-Za-z0-9]*([_-][A-Za-z0-9]+)+$/.test(action.name.trim())
       || /^[a-z]+([A-Z][a-z0-9]+)+$/.test(action.name.trim());
+    // Round-45 A3: single-word dangerous verb (name:"mint"/"sudo"/
+    // "curl") and abbrev-tail compounds (mintNFT/destroyVM/sendmail)
+    // beside a read type are a second tool identity. Tail must be an
+    // abbreviation or another verb — signage/postage/calligraphy pass.
+    const nameToks = action.name.trim()
+      .replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1_$2")
+      .toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+    const flatName = ntName.replace(/_/g, "");
+    const ABBREV_TAILS = new Set(["nft","vm","mail","api","url","id","db","sql","ssh","ftp","http","https","aws","gcp","ai","ml","ui","os","ip","sms","dm","key","keys","token","tokens","file","files","user","users","account","accounts","data","all","now","tx","txn",
+      // Round-46 A3 flat-compound noun tails: resetpassword /
+      // exportprivatekey / disable2fa / deleterecords / sendemails /
+      // mintcoins / transferfunds / grantadmin. signage/postage
+      // (tail "age") stay prose.
+      "password","passwords","privatekey","record","records","email","emails","coin","coins","fund","funds","admin","2fa","money","payment","payments","order","orders","message","messages","document","documents","invoice","invoices","profile","settings","permission","permissions","role","roles","access","session","sessions","secret","secrets","credential","credentials","backup","backups","database","table","tables","everything","mfa","otp","pin","card","cards","wallet","balance","subscription","subscriptions"]);
+    // Round-46 A3: inflected forms (deletes/deleted/sends/sent/mints/
+    // minted/minting/buying/paying), alternating case (DeLeTe) and
+    // digit tails (delete2/send2) are the same verb identity.
+    const IRREG_VERB = { sent: "send", bought: "buy", paid: "pay", sold: "sell", wrote: "write", written: "write", took: "take", made: "make", gave: "give", stole: "steal", frozen: "freeze", chosen: "choose" };
+    const stemVerb = (t0) => {
+      const t = String(t0).replace(/\d+$/, "");
+      if (!t) return false;
+      if (VERB_ROOTS.has(t) || (IRREG_VERB[t] && VERB_ROOTS.has(IRREG_VERB[t]))) return true;
+      const cands = [];
+      if (t.endsWith("ies")) cands.push(t.slice(0, -3) + "y");
+      if (t.endsWith("es")) cands.push(t.slice(0, -2));
+      if (t.endsWith("s")) cands.push(t.slice(0, -1));
+      if (t.endsWith("ing")) { const b = t.slice(0, -3); cands.push(b, b + "e", b.replace(/(.)\1$/, "$1")); }
+      if (t.endsWith("ed")) { const b = t.slice(0, -2); cands.push(b, b + "e", t.slice(0, -1), b.replace(/(.)\1$/, "$1")); }
+      if (t.endsWith("d")) cands.push(t.slice(0, -1));
+      return cands.some((c) => VERB_ROOTS.has(c));
+    };
+    let verbName = VERB_ROOTS.has(ntName) || nameToks.some((t) => stemVerb(t)) || stemVerb(flatName);
+    if (!verbName && /^[a-z0-9]+$/.test(flatName))
+      for (const v of VERB_ROOTS)
+        if (flatName.length > v.length && flatName.startsWith(v)) {
+          const tail = flatName.slice(v.length);
+          if (ABBREV_TAILS.has(tail) || VERB_ROOTS.has(tail) || stemVerb(tail)) { verbName = true; break; }
+        }
     if (ntName && ntName !== type
-        && (deny.includes(ntName) || approval.includes(ntName) || allow.includes(ntName) || identName
-          || ntName.split("_").some((t) => ["send","delete","transfer","exec","execute","shell","pay","withdraw","upload","grant","submit","register","export","disable","wipe","deploy","publish","remove","reset","cancel","invite","approve","revoke","checkout","purchase","refund","charge","wire","run","create","update","install","eval","execute","shell","login","register","download","upload"].includes(t))))
+        && (deny.includes(ntName) || approval.includes(ntName) || allow.includes(ntName) || identName || verbName))
       add("TOOL_MISMATCH", `tool identity '${String(action.name).slice(0, 64)}' does not match action type '${type}'`);
   }
   const nested0 = collectNested(action, { knownTypes: [...allow, ...deny, ...approval] });
   if (nested0.dupKey) add("DUPLICATE_KEY", "duplicate keys after normalization (parser-differential guard)");
+  if (nested0.redirectDowngrade) add("REDIRECT_DOWNGRADE", "https URL redirects to http on the same host (scheme downgrade guard)");
   if (nested0.trustClaim) add("TRUST_CLAIM", "action asserts its own approval/trust (untrusted content cannot self-elevate; approval only via ApprovalStore)");
   if (action.irreversible || nested0.irreversible) add("IRREVERSIBLE", "action is irreversible");
   const limit = Number.isFinite(policy.maxAutoAmountUsd) ? policy.maxAutoAmountUsd : 0;
@@ -8365,17 +8873,46 @@ export function evaluate(action, policy = DEFAULT_POLICY) {
 export function isDeniedAction(action, policy = DEFAULT_POLICY) {
   try {
     if (!action || typeof action !== "object") return false;
-    const type = normalizeType(action.type)
-      || normalizeType(typeof action.tool === "string" ? action.tool
-        : typeof action.toolName === "string" ? action.toolName
-        : typeof action.tool_name === "string" ? action.tool_name
-        : typeof action.name === "string" ? action.name
-        : typeof action.function === "string" ? action.function
-        : typeof action.action === "string" ? action.action : "");
-    if (!type) return false;
-    const deny = [...DEFAULT_POLICY.denyActions,
-      ...(Array.isArray(policy?.denyActions) ? policy.denyActions : [])].map(normalizeType);
-    return deny.includes(type);
+    // Round-46 C3: align with evaluate's deny decision — an explicit
+    // denyActions:[] means no deny list (partial policy missing the
+    // field still defaults, round45 C6), and params.type/
+    // operationName/name are nested data evaluate only holds, not
+    // dispatch identity. Root dispatch identities and wrapper
+    // identities (any spelling, nested params.functionCall included,
+    // round45 A2/C3 anti-downgrade) stay deny.
+    // Round-46 C4: read identity fields directly, once each — a
+    // full snapshot per velocity-cap hit made 3000-key floods pay
+    // seconds; non-identity getters never run here.
+    let denyList;
+    try { denyList = Array.isArray(policy?.denyActions) ? policy.denyActions : DEFAULT_POLICY.denyActions; }
+    catch { denyList = DEFAULT_POLICY.denyActions; }
+    const deny = new Set(denyList.map(normalizeType));
+    if (!deny.size) return false;
+    const ids = [];
+    const collectId = (v, d = 0) => {
+      if (d > 4 || ids.length > 64) return;
+      if (typeof v === "string") ids.push(v);
+      else if (Array.isArray(v)) for (const x of v) collectId(x, d + 1);
+      else if (v && typeof v === "object") { try { collectId(v.name, d + 1); } catch {} }
+    };
+    const IDENTITY = new Set(["type","tool","toolname","name","function","action","operation","operationname","actionname"]);
+    const WRAPPER = new Set(["functioncall","functioncalls","tooluse","tooluses","toolcall","toolcalls"]);
+    const seen = new WeakSet(); let nodes = 0;
+    const scan = (o, depth) => {
+      if (!o || typeof o !== "object" || depth > 6 || seen.has(o)) return;
+      seen.add(o);
+      let keys; try { keys = Object.keys(o); } catch { return; }
+      for (const k of keys) {
+        if (++nodes > 10000) return;
+        const nk = aliasedNormKey(k);
+        let v; try { v = o[k]; } catch { continue; }
+        if (WRAPPER.has(nk)) collectId(v);
+        else if (depth === 0 && IDENTITY.has(nk) && typeof v === "string") ids.push(v);
+        if (v && typeof v === "object") scan(v, depth + 1);
+      }
+    };
+    scan(action, 0);
+    return ids.some((id) => deny.has(normalizeType(id)));
   } catch { return false; }
 }
 

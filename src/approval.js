@@ -52,10 +52,50 @@ function approvalDigest(value) {
   // contents, functions, depth>32 leaves): refuse to bind an approval
   // to a form that does not distinguish the action.
   if (hasMarker(bound)) throw new TypeError("action contains un-snapshotable/truncated content (fail-closed)");
-  let digest;
-  try { digest = actionDigest(jsonNormalize(bound)); }
-  catch { digest = actionDigest(bound); } // cyclic: JSON round-trip impossible anyway; canonical $ref form
-  return { bound, digest };
+  let digest, execBound = bound;
+  try {
+    const normalized = jsonNormalize(bound);
+    digest = actionDigest(normalized);
+    // Round-45 B2: the digest bound the JSON-normalized form but the
+    // executor received the raw snapshot — approve {amount:null},
+    // present {amount:NaN}, execute NaN. Return the frozen
+    // normalized form so executed == approved, byte for byte.
+    const freezeDeep = (v, seen = new WeakSet()) => {
+      if (!v || typeof v !== "object" || seen.has(v)) return v;
+      seen.add(v);
+      for (const x of Object.values(v)) freezeDeep(x, seen);
+      return Object.freeze(v);
+    };
+    execBound = freezeDeep(normalized);
+  } catch {
+    digest = actionDigest(bound); // cyclic/expansion: canonical $ref digest distinguishes NaN/null
+    // Round-46 B-obs: the fallback bound was the RAW snapshot —
+    // approve {amount:null} cyclic, present {amount:NaN} cyclic
+    // variants executed un-normalized values. Normalize with a memo
+    // (cycles/shared refs preserved, no DAG expansion): NaN/Infinity
+    // -> null, -0 -> 0, undefined props dropped, then freeze.
+    const memo = new WeakMap();
+    const normCyc = (v) => {
+      if (v === undefined) return null;
+      if (typeof v === "number") return Number.isFinite(v) ? (Object.is(v, -0) ? 0 : v) : null;
+      if (v === null || typeof v !== "object") return v;
+      if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v.toISOString();
+      if (memo.has(v)) return memo.get(v);
+      if (Array.isArray(v)) { const out = []; memo.set(v, out);
+        for (let i = 0; i < v.length; i++) out.push(normCyc(v[i])); return out; }
+      const out = {}; memo.set(v, out);
+      for (const k of Object.keys(v)) if (v[k] !== undefined) out[k] = normCyc(v[k]);
+      return out;
+    };
+    const freezeCyc = (v, seen = new WeakSet()) => {
+      if (!v || typeof v !== "object" || seen.has(v)) return v;
+      seen.add(v);
+      for (const x of Object.values(v)) freezeCyc(x, seen);
+      return Object.freeze(v);
+    };
+    execBound = freezeCyc(normCyc(bound));
+  }
+  return { bound: execBound, digest };
 }
 
 export class ApprovalStore {
@@ -181,7 +221,7 @@ export class ApprovalStore {
     let digest, contextDigest;
     try {
       digest = approvalDigest(action).digest;
-      contextDigest = context == null ? null : approvalDigest(context).digest;
+      contextDigest = (context == null || (typeof context === "number" && !Number.isFinite(context))) ? null : approvalDigest(context).digest; // round46 B-obs: NaN context == no context, both sides
     } catch { return { ok: false, why: "action could not be snapshotted/digested (fail-closed)" }; }
     this._pruneExpired();
     { const why = quotaWhy(); if (why) return { ok: false, why }; }
@@ -224,7 +264,7 @@ export class ApprovalStore {
     if (p.agentDid && (p.agentDid === approverB.trim()
         || (normId(p.agentDid) && normId(p.agentDid) === normId(approverB))))
       return { ok: false, why: "agent cannot approve its own action (self-approval, alias-normalized)" };
-    const cleaned = approverB.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "").trim();
+    const cleaned = approverB.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0]|[\u{E0000}-\u{E0FFF}]/gu, "").trim(); // round46 B4 full invisible set
     if (!cleaned) return { ok: false, why: "approver identity empty after control-character cleaning" };
     p.approvedBy = redact(approverB.slice(0, 512)) !== approverB.slice(0, 512) ? "[REDACTED]" : cleaned.slice(0, 200); // redact window covering stored 200, not 64KB identity (round33)
     this._markEstablished(p.agentDid);
@@ -274,7 +314,7 @@ export class ApprovalStore {
     p._reserving = true;
     try {
       if (p.contextDigest) {
-        let cd = null; try { cd = context == null ? null : approvalDigest(context).digest; } catch {}
+        let cd = null; try { cd = (context == null || (typeof context === "number" && !Number.isFinite(context))) ? null : approvalDigest(context).digest; } catch {}
         if (!cd || !digestEqual(cd, p.contextDigest))
           return failProbe("approval context does not match (policy/session/purpose binding)");
       }

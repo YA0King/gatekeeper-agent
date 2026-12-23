@@ -72,11 +72,11 @@ export interface GateOptions { policy?: Policy; shadowPolicy?: Policy | null; lo
 export declare function gate(action: unknown, opts: GateOptions): Promise<Verdict>;
 export declare function createGate(opts: GateOptions & { maxActionsPerMinute?: number; maxSpendUsdPerHour?: number | null; maxEgressBytesPerMinute?: number | null; now?: () => number }): {
   gate(action: unknown): Promise<Verdict>;
-  reserveSpend(action: unknown): { ok: boolean; id: string | null; amt: number; why?: string };
+  reserveSpend(action: unknown): { ok: boolean; id: string | null; amt: number; why?: string; action?: unknown; snapshotDigest?: string | null };
   commitSpend(id: string): { ok: boolean; amt?: number; why?: string };
   releaseSpend(id: string): { ok: boolean; why?: string };
-  recordSpend(action: unknown): { ok: boolean; overCap: boolean; actionsLastMinute: number; spendLastHourUsd: number; velocitySuppressed: number };
-  stats(): { actionsLastMinute: number; spendLastHourUsd: number; committedSpendLastHourUsd: number; pendingSpendUsd: number; pendingSpendLastHourUsd: number; egressBytesLastMinute: number; velocitySuppressed: number };
+  recordSpend(action: unknown): { ok: boolean; overCap: boolean; actionsLastMinute: number; spendLastHourUsd: number; velocitySuppressed: number; action?: unknown; snapshotDigest?: string | null };
+  stats(): { actionsLastMinute: number; spendLastHourUsd: number; committedSpendLastHourUsd: number; pendingSpendUsd: number; pendingSpendLastHourUsd: number; egressBytesLastMinute: number; velocitySuppressed: number; denySuppressed: number };
 };
 export declare function bindIdentity(opts?: { env?: string; timeoutMs?: number }): Promise<{ mode: string; env?: string; tenantDid?: string; orgDid?: string; agentDid?: string | null; agentApiKey?: string; note?: string; [k: string]: unknown }>;
 export declare function authenticateOnly(opts?: { apiKey?: string; env?: string; timeoutMs?: number }): Promise<{ mode: string; env?: string; tenantDid: string | null; note?: string }>;

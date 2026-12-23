@@ -47,6 +47,13 @@ function releaseAnchorLock(lock) {
 }
 
 const GENESIS = "0".repeat(64);
+// Round-46 B4: stored identity/reason/type fields strip the full
+// invisible/bidi set (LRM/RLM/ALM, deprecated format controls,
+// ZWSP/WJ/BOM, soft hyphen, CGJ, Mongolian vowel separator, Hangul
+// filler, Braille blank, variation selectors, tag characters) —
+// the round45 subset left visual-spoofing characters in the chain.
+const AUDIT_INVISIBLE_RE = /[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0]|[\u{E0000}-\u{E0FFF}]/gu;
+const stripAuditInvisible = (v) => String(v).replace(AUDIT_INVISIBLE_RE, "");
 
 // Full-parameter canonical form: every field counts, key order doesn't.
 // Strings/keys are NFC-normalized, -0 collapses to 0, and values JSON
@@ -421,19 +428,22 @@ export class AuditLog {
       // Stored form is 256 chars: redact a 512-char window covering
       // it (a secret crossing the 256 boundary is still recognized
       // whole) instead of redacting a 64KB identity string (round33).
-      agentDid: typeof agentDid === "string" && agentDid ? redact(agentDid.slice(0, 512).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "")).slice(0, 256) : "offline:no-did", // slice BEFORE regex (round37: 20MB DID fully processed)
-      action: (() => { const r = jsonSafe(redact(action)); const j = JSON.stringify(r) ?? "";
+      agentDid: typeof agentDid === "string" && agentDid ? redact(stripAuditInvisible(agentDid.slice(0, 512))).slice(0, 256) : "offline:no-did", // slice BEFORE regex (round37: 20MB DID fully processed)
+      action: (() => { let r = jsonSafe(redact(action));
+        if (r && typeof r === "object" && !Array.isArray(r) && typeof r.type === "string")
+          r = { ...r, type: stripAuditInvisible(r.type) }; // round46 B4
+        const j = JSON.stringify(r) ?? "";
         // Round-38: deadline-expired redact can return a bare string;
         // storing it would brick verify()'s action-object check.
         return (!r || typeof r !== "object" || Array.isArray(r) || Buffer.byteLength(j, "utf8") > 65_536)
-          ? { __gatekeeper_truncated: true, bytes: Buffer.byteLength(j, "utf8"), type: typeof r?.type === "string" ? r.type.slice(0, 64) : "unknown" } : r; })(),
+          ? { __gatekeeper_truncated: true, bytes: Buffer.byteLength(j, "utf8"), type: typeof r?.type === "string" ? stripAuditInvisible(r.type).slice(0, 64) : "unknown" } : r; })(),
       actionDigest: actionDigest(action),
       decision: DECISIONS.has(decision) ? decision : "require_approval",
       // Reasons are judged as a WHOLE array too (round35): a secret
       // sharded across reason strings ("sk-A","b3dE",...) survived
       // per-item redaction verbatim in the audit file.
       reasons: jsonSafe((() => { const rs = (Array.isArray(reasons) ? reasons : []).slice(0, 50)
-          .map((r) => String(r).slice(0, 1024));
+          .map((r) => stripAuditInvisible(String(r)).slice(0, 1024)); // round45 B3 + round46 B4: bidi/invisible never stored
         if (rs.length > 1 && scanPayload(rs)) {
           const whole = redact(rs);
           if (Array.isArray(whole)) return whole.map((r) => String(r).slice(0, 512));
@@ -442,7 +452,7 @@ export class AuditLog {
         return rs.map((r) => redact(r).slice(0, 512)); })()), // stored form is 512 chars: redact a bounded window covering it (50x100KB reasons DoS)
       approver: typeof approver === "string"
         ? (redact(approver.slice(0, 512)) !== approver.slice(0, 512) ? "[REDACTED]" // window covers stored 200 (round33)
-          : approver.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "").slice(0, 200)) : null,
+          : stripAuditInvisible(approver).slice(0, 200)) : null,
       prev: this.lastHash,
     };
     // Round-40 cross-field shard: a secret split across action fields /
@@ -450,32 +460,78 @@ export class AuditLog {
     // audit file reconstructable. Judge the joined leaves as a whole;
     // on a hit, blank the stored payload (hash still binds the entry).
     {
-      const leaves = [];
-      const walk = (v, d = 0) => { if (d > 32 || leaves.length > 4096) return;
-        if (typeof v === "string") leaves.push(v);
-        else if (Array.isArray(v)) v.forEach((x) => walk(x, d + 1));
-        else if (v && typeof v === "object") Object.values(v).forEach((x) => walk(x, d + 1)); };
-      walk(entry.action); walk(entry.reasons);
-      if (typeof entry.approver === "string" && entry.approver.length <= 64) leaves.push(entry.approver); // long approver already window-redacted; joining it FP-blanks identity (r33)
-      const joined = leaves.join("");
+      // Round-45 B1: leaves missed agentDid, approver >64, action
+      // KEYS, and prev reasons/agentDid/approver — a secret split
+      // agentDid+action.data (or prev-reasons+this-entry) landed
+      // verbatim reconstructable. All stored attacker-controlled
+      // fields join, both orders scanned, agentDid blanked on hit.
+      // Hash/prev/digest fields stay out (digests, not shards).
+      const leaves = []; // {s, frag} frag = counts for prefix-less shard rule
+      // Round-46 B1: leaf-budget overflow was silent — marker head +
+      // 4100 filler fields + tail stored the tail verbatim because
+      // the walk stopped before reaching it. Overflow blanks the
+      // payload (fail-closed), never truncates the scan quietly.
+      let leavesOverflow = false;
+      const walk = (v, d = 0, frag = true) => {
+        if (leaves.length > 4096) { leavesOverflow = true; return; }
+        if (d > 32) { if (typeof v === "string" ? v.length > 0 : (v && typeof v === "object" && Object.keys(v).length > 0)) leavesOverflow = true; return; }
+        if (typeof v === "string") leaves.push({ s: v, frag });
+        else if (Array.isArray(v)) v.forEach((x) => walk(x, d + 1, frag));
+        else if (v && typeof v === "object")
+          for (const [k, x] of Object.entries(v)) { leaves.push({ s: k, frag: false }); walk(x, d + 1, frag); } };
+      const entryLeaves = (e) => {
+        const before = leaves.length;
+        if (typeof e.agentDid === "string") leaves.push({ s: e.agentDid, frag: false });
+        walk(e.action); walk(e.reasons);
+        if (typeof e.approver === "string") leaves.push({ s: e.approver, frag: false });
+        return leaves.slice(before);
+      };
+      const cur = entryLeaves(entry);
+      const curOverflow = leavesOverflow;
+      const joined = cur.map((x) => x.s).join("");
+      const joinedRev = [...cur].reverse().map((x) => x.s).join("");
       // Prefix-less windows: two+ mixed-case/digit alnum fragments
       // totalling 32+ chars are a sharded secret body even when the
-      // known prefix (sk-proj- etc.) was never stored.
-      const frags = leaves.filter((x) => /^[A-Za-z0-9_-]{12,}$/.test(x)
-        && /[a-z]/.test(x) && /[A-Z]/.test(x) && /[0-9]/.test(x));
+      // known prefix (sk-proj- etc.) was never stored. Identity
+      // leaves (agentDid/approver/keys) do not count as fragments.
+      const frags = cur.filter((x) => x.frag && /^[A-Za-z0-9_-]{12,}$/.test(x.s)
+        && /[a-z]/.test(x.s) && /[A-Z]/.test(x.s) && /[0-9]/.test(x.s));
       const sharded = frags.length >= 2
-        && frags.reduce((a, x) => a + x.length, 0) >= 32;
-      const curLeafCount = leaves.length;
-      for (const pe of this.entries.slice(-8)) walk(pe.action);
-      const prevJoined = leaves.slice(curLeafCount).join("").slice(-16384); // round43: cap cross-entry scan tax
-      const crossEntry = joined.length >= 4 && prevJoined.length > 0
-        && scanPayload([prevJoined + joined]) && !scanPayload([joined]); // round42 cross-entry shard
-      if (sharded || crossEntry || (joined.length >= 16 && scanPayload([joined]))) {
+        && frags.reduce((a, x) => a + x.s.length, 0) >= 32;
+      const prev = [];
+      for (const pe of this.entries.slice(-8)) prev.push(...entryLeaves(pe));
+      const prevJoined = prev.map((x) => x.s).join("").slice(-16384); // round43: cap cross-entry scan tax
+      const curHit = joined.length >= 16
+        && (scanPayload([joined]) || scanPayload([joinedRev]));
+      const crossEntry = !curHit && joined.length >= 4 && prevJoined.length > 0
+        && (scanPayload([prevJoined + joined]) || scanPayload([joined + prevJoined]));
+      // Head shard already per-field redacted to a marker (agentDid/
+      // reasons/approver half of a secret): the verbatim tail token
+      // in this entry is partial credential disclosure. Marker in
+      // this or a recent entry + token/digit tail here blanks.
+      const hasMarker = cur.some((x) => x.s.includes("[REDACTED]"))
+        || prev.some((x) => x.s.includes("[REDACTED]"));
+      const tailFrag = cur.some((x) => x.frag
+        && ((/^[A-Za-z0-9_-]{16,}$/.test(x.s) && /[a-z]/.test(x.s) && /[0-9]/.test(x.s))
+          || /^\d{8,}$/.test(x.s)));
+      // Round-46 B2: marker memory does not expire after 8 entries —
+      // a strong high-entropy tail blanks whenever any earlier entry
+      // carried a redaction marker (cached scan, not per-append O(n)).
+      if (this._seenMarker === undefined)
+        this._seenMarker = this.entries.some((e) => JSON.stringify(e).includes("[REDACTED]"));
+      const strongTail = cur.some((x) => x.frag
+        && ((/^[A-Za-z0-9_-]{20,}$/.test(x.s) && /[a-z]/.test(x.s) && /[A-Z]/.test(x.s) && /[0-9]/.test(x.s)
+             && !/^[0-9a-f]{64}$/i.test(x.s))
+          || /^\d{12,}$/.test(x.s)));
+      if (curOverflow || sharded || crossEntry || curHit || (hasMarker && tailFrag)
+          || (this._seenMarker && strongTail)) {
         entry.action = { __gatekeeper_truncated: true, bytes: Buffer.byteLength(JSON.stringify(entry.action) ?? "", "utf8"),
-          type: typeof entry.action?.type === "string" ? entry.action.type.slice(0, 64) : "unknown" };
+          type: typeof entry.action?.type === "string" ? stripAuditInvisible(entry.action.type).slice(0, 64) : "unknown" };
         entry.reasons = entry.reasons.map(() => "[REDACTED]");
         if (entry.approver) entry.approver = "[REDACTED]";
+        entry.agentDid = "[REDACTED]";
       }
+      if (hasMarker || curOverflow) this._seenMarker = true;
     }
     entry.hash = hash(canonical(entry));
     if (this.hmacKey) entry.mac = this.macFor(entry);
@@ -770,7 +826,7 @@ export class AuditLog {
     const cp = { entries: this.entries.length, head: this.lastHash, keyed: Boolean(this.hmacKey), exportedAt: new Date().toISOString() };
     if (this.hmacKey) cp.headMac = createHmac("sha256", this.hmacKey)
       .update(canonical({ entries: cp.entries, head: cp.head, exportedAt: cp.exportedAt })).digest("hex");
-    return cp;
+    return Object.freeze(cp); // round45 B3: checkpoint is immutable evidence
   }
   // External anchoring: hand the checkpoint to a sink outside this
   // process's trust domain (append-only file on another volume, WORM
@@ -784,8 +840,8 @@ export class AuditLog {
     const cp = this.checkpoint();
     const put = typeof sink === "function" ? sink : sink?.put ?? sink?.append;
     if (typeof put !== "function") throw new Error("anchor sink must be a function or {put|append}");
-    await put.call(sink, cp);
-    return cp;
+    await put.call(sink, { ...cp }); // sink gets its own copy: it cannot rewrite the caller's checkpoint (round45 B3)
+    return Object.freeze({ ...cp });
   }
   // Verify the current log against a previously anchored checkpoint:
   // the anchored head must appear as a prefix of the current chain
@@ -874,8 +930,11 @@ export function fileAnchorSink(path) {
       const cp = {};
       if (cpIn && typeof cpIn === "object") for (const k of ["head","entries","headMac","exportedAt","keyed"])
         if (k in cpIn) cp[k] = cpIn[k];
-      if (!/^[0-9a-f]{64}$/.test(cp.head || "") || !Number.isSafeInteger(cp.entries) || cp.entries < 0
-          || (cp.headMac !== undefined && !/^[0-9a-f]{64}$/.test(cp.headMac || ""))
+      // Round-46 B3: typeof first — an object head/headMac passed the
+      // regex via toString() coercion, then toJSON() wrote a secret
+      // into the anchor and poisoned readAnchors.
+      if (typeof cp.head !== "string" || !/^[0-9a-f]{64}$/.test(cp.head) || !Number.isSafeInteger(cp.entries) || cp.entries < 0
+          || (cp.headMac !== undefined && (typeof cp.headMac !== "string" || !/^[0-9a-f]{64}$/.test(cp.headMac)))
           || (cp.exportedAt !== undefined && (typeof cp.exportedAt !== "string" || cp.exportedAt.length > 64 || Number.isNaN(Date.parse(cp.exportedAt))))
           || (cp.keyed !== undefined && typeof cp.keyed !== "boolean"))
         throw new TypeError("anchor checkpoint malformed (refusing to write)");
@@ -894,7 +953,8 @@ export function fileAnchorSink(path) {
           const cutB = rawB.lastIndexOf(10) + 1;
           let tailOk = false;
           try { const x = parseActionJson(rawB.subarray(cutB).toString("utf8").replace(/^\uFEFF/, ""));
-            tailOk = !!x && /^[0-9a-f]{64}$/.test(x.head || "")
+            tailOk = !!x && typeof x.head === "string" && /^[0-9a-f]{64}$/.test(x.head)
+              && (x.headMac === undefined || (typeof x.headMac === "string" && /^[0-9a-f]{64}$/.test(x.headMac)))
               && Number.isSafeInteger(x.entries) && x.entries >= 0; } catch {}
           if (!tailOk) { const fdT = openRegularSync(path, fsConstants.O_RDWR);
             try { ftruncateSync(fdT, cutB); fsyncSync(fdT); } finally { closeSync(fdT); } }
@@ -941,7 +1001,10 @@ export function readAnchors(path) {
   const anchors = rawLines.filter((l) => l.trim())
     .map((l, i) => {
       let x; try { x = parseActionJson(l); } catch { throw new Error(`anchor file corrupt at line ${i + 1} (fail-closed)`); }
-      if (!x || !/^[0-9a-f]{64}$/.test(x.head || "") || !Number.isSafeInteger(x.entries) || x.entries < 0)
+      if (!x || typeof x.head !== "string" || !/^[0-9a-f]{64}$/.test(x.head) || !Number.isSafeInteger(x.entries) || x.entries < 0
+          || (x.headMac !== undefined && (typeof x.headMac !== "string" || !/^[0-9a-f]{64}$/.test(x.headMac)))
+          || (x.exportedAt !== undefined && typeof x.exportedAt !== "string")
+          || (x.keyed !== undefined && typeof x.keyed !== "boolean"))
         throw new Error(`anchor file malformed at line ${i + 1} (fail-closed)`);
       const clean = {}; for (const k of ["head","entries","headMac","exportedAt","keyed"]) if (k in x) clean[k] = x[k];
       return clean;
