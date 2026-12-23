@@ -42,7 +42,7 @@ test("r41-1: exact-by-default; explicit wildcard subdomain grant", () => {
   assert.deepEqual(mergePolicies({ allowedHosts: ["*.example.com"] },
     { allowedHosts: ["*.api.example.com"] }).allowedHosts, ["*.api.example.com"]);
   assert.deepEqual(mergePolicies({ allowedHosts: ["example.com"] },
-    { allowedHosts: ["api.example.com"] }).allowedHosts, ["api.example.com"]);
+    { allowedHosts: ["api.example.com"] }).allowedHosts, null);
   assert.equal(mergePolicies({ allowedHosts: ["*.example.com"] },
     { allowedHosts: ["*.other.com"] }).allowedHosts, null);
   assert.equal(mergePolicies({ allowedHosts: ["evil.example.com"] }, {}).allowedHosts, null);

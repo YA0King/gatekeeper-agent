@@ -4,7 +4,7 @@
 // not just recomputing SHA-256. Without a key the chain is tamper-evident
 // only against edits that don't recompute — export checkpoints either way.
 import { createHash, createHmac, timingSafeEqual, randomBytes } from "node:crypto";
-import { appendFileSync, readFileSync, existsSync, fsyncSync, openSync, closeSync, writeSync, statSync, lstatSync, fchmodSync, readSync, unlinkSync, truncateSync, renameSync, fstatSync, constants as fsConstants } from "node:fs";
+import { appendFileSync, readFileSync, existsSync, fsyncSync, openSync, closeSync, writeSync, statSync, lstatSync, fchmodSync, readSync, unlinkSync, truncateSync, ftruncateSync, renameSync, fstatSync, constants as fsConstants } from "node:fs";
 import { redact, scanPayload, parseActionJson, snapshotAction, streamingStringDigest } from "./policy.js";
 
 const GENESIS = "0".repeat(64);
@@ -107,6 +107,13 @@ function readRegularSync(path, cap = 268_435_456) {
   } finally { closeSync(fd); }
 }
 
+function readRegularBufferSync(path, cap = 268_435_456) {
+  const fd = openRegularSync(path, fsConstants.O_RDONLY);
+  try { const st = fstatSync(fd); if (st.size > cap) throw new Error("file exceeds load cap (fail-closed)");
+    const buf = Buffer.alloc(st.size); let off = 0;
+    while (off < buf.length) { const n = readSync(fd, buf, off, buf.length - off, off); if (n <= 0) break; off += n; }
+    return buf.subarray(0, off); } finally { closeSync(fd); }
+}
 export class AuditLog {
   // opts: { hmacKey } — or pass the key string directly as 2nd arg.
   constructor(path = null, opts = {}) {
@@ -209,9 +216,14 @@ export class AuditLog {
         try {
           const lockAge = Date.now() - lstatSync(lockPath).mtimeMs;
           if (lockAge > 30_000 || lockAge < -60_000) { // future-mtime lock would DoS forever
+            const before = (() => { try { return readRegularSync(lockPath, 4096); } catch { return null; } })();
             const trash = lockPath + ".stale." + randomBytes(6).toString("hex");
             renameSync(lockPath, trash);
-            try { unlinkSync(trash); } catch {}
+            const stolen = (() => { try { return readRegularSync(trash, 4096); } catch { return null; } })();
+            if (before !== null && stolen !== before) {
+              // Round-42: we renamed a FRESH lock, not the stale one.
+              try { if (!existsSync(lockPath)) renameSync(trash, lockPath); else unlinkSync(trash); } catch {}
+            } else { try { unlinkSync(trash); } catch {} }
             continue;
           }
         } catch {}
@@ -221,9 +233,19 @@ export class AuditLog {
       }
     }
   }
+  #assertLock(lock) {
+    let cur = null; try { cur = readRegularSync(lock.lockPath, 4096); } catch {}
+    if (cur !== lock.token) throw new Error("audit lock lost (stolen as stale) — refusing to write (fail-closed fencing)");
+  }
   #releaseLock(lock) {
     try { closeSync(lock.fd); } catch {}
-    try { if (readRegularSync(lock.lockPath, 4096) === lock.token) unlinkSync(lock.lockPath); } catch {}
+    try {
+      const trash = lock.lockPath + ".rel." + randomBytes(6).toString("hex");
+      renameSync(lock.lockPath, trash);
+      if (readRegularSync(trash, 4096) === lock.token) unlinkSync(trash);
+      else if (!existsSync(lock.lockPath)) renameSync(trash, lock.lockPath); // was someone else's fresh lock: restore
+      else unlinkSync(trash);
+    } catch {}
   }
   recoverIncompleteTail() {
     if (!this.path || !this.corrupt?.incompleteTail)
@@ -239,11 +261,16 @@ export class AuditLog {
       // replacement (middle garbage + partial tail, or a swapped
       // prefix): truncating then reported success over a file that
       // stayed corrupt / no longer matched memory.
-      let raw;
-      try { raw = readRegularSync(this.path, 268_435_456); }
+      let rawBuf;
+      try { rawBuf = readRegularBufferSync(this.path, 268_435_456); } catch { return { ok: false, why: "audit file unreadable/not a regular file (fail-closed)" }; }
+      const raw = rawBuf.toString("utf8");
+      try { raw; }
       catch { return { ok: false, why: "audit file unreadable/not a regular file (fail-closed)" }; }
-      if (raw.trim() === "" && this.entries.length === 0) { // whitespace-only file: truncate to a real empty chain
-        truncateSync(this.path, 0); this.corrupt = null; this.fileSize = 0; this._badLines = [];
+      if (raw.trim() === "" && this.entries.length === 0) {
+        this.#assertLock(lock);
+        const fd0 = openRegularSync(this.path, fsConstants.O_RDWR);
+        try { ftruncateSync(fd0, 0); fsyncSync(fd0); } finally { closeSync(fd0); }
+        this.corrupt = null; this.fileSize = 0; this._badLines = [];
         return { ok: true, droppedChars: raw.length, entries: 0, head: this.lastHash };
       }
       if (raw.endsWith("\n")) return { ok: false, why: "no incomplete tail on disk (fail-closed)" };
@@ -259,7 +286,10 @@ export class AuditLog {
         if (!same)
           return { ok: false, why: "audit file prefix differs from loaded chain (same-size replacement?) — reload before recovering (fail-closed)" };
       }
-      truncateSync(this.path, Buffer.byteLength(raw.slice(0, cut), "utf8"));
+      this.#assertLock(lock); // fencing before destructive truncate
+      const cutBytes = rawBuf.lastIndexOf(10) + 1; // round42: byte offset, not decoded-string length (invalid UTF-8)
+      const fdR = openRegularSync(this.path, fsConstants.O_RDWR); // O_NOFOLLOW: swapped symlink refused
+      try { ftruncateSync(fdR, cutBytes); fsyncSync(fdR); } finally { closeSync(fdR); }
       // Reload and verify what is actually on disk before clearing
       // corrupt: success is only reported for a chain that verifies.
       let fresh;
@@ -390,7 +420,12 @@ export class AuditLog {
         && /[a-z]/.test(x) && /[A-Z]/.test(x) && /[0-9]/.test(x));
       const sharded = frags.length >= 2
         && frags.reduce((a, x) => a + x.length, 0) >= 32;
-      if (sharded || (joined.length >= 16 && scanPayload([joined]))) {
+      const curLeafCount = leaves.length;
+      for (const pe of this.entries.slice(-8)) walk(pe.action);
+      const prevJoined = leaves.slice(curLeafCount).join("");
+      const crossEntry = joined.length >= 4 && prevJoined.length > 0
+        && scanPayload([prevJoined + joined]) && !scanPayload([joined]); // round42 cross-entry shard
+      if (sharded || crossEntry || (joined.length >= 16 && scanPayload([joined]))) {
         entry.action = { __gatekeeper_truncated: true, bytes: Buffer.byteLength(JSON.stringify(entry.action) ?? "", "utf8"),
           type: typeof entry.action?.type === "string" ? entry.action.type.slice(0, 64) : "unknown" };
         entry.reasons = entry.reasons.map(() => "[REDACTED]");
@@ -511,7 +546,9 @@ export class AuditLog {
         }
         const line = prefix + JSON.stringify(entry) + "\n";
         const lineBytes = Buffer.byteLength(line);
+        this.#assertLock(lock); // round42 fencing: stolen lock must not write
         const curNow = existsSync(this.path) ? statSync(this.path).size : 0;
+        if (curNow !== cur) throw new Error("audit file changed under lock — refusing to fork chain (fail-closed)");
         if (this.maxFileBytes !== null && curNow + lineBytes > this.maxFileBytes)
           throw new Error("audit append would exceed maxFileBytes — rotate: anchor a checkpoint, start a new log (fail-closed)");
         const fd = openRegularSync(this.path, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND, 0o600); // audit metadata is owner-only; never follow a swapped-in symlink, never block on a FIFO
@@ -675,7 +712,7 @@ export class AuditLog {
       // in-memory chain verifies trivially over a corrupt file).
       try {
         const fresh = new AuditLog(this.path, this.hmacKey ? { hmacKey: this.hmacKey, maxFileBytes: this.maxFileBytes ?? undefined } : { hmacKey: null, maxFileBytes: this.maxFileBytes ?? undefined });
-        ok = !fresh.corrupt && fresh.verify().ok
+        ok = !fresh.corrupt && fresh._verifyMemory().ok // ctor already verified disk; avoid 5x full verify
           && fresh.entries.length >= this.entries.length
           && (this.entries.length === 0 || fresh.entries[this.entries.length - 1]?.hash === this.lastHash);
         if (ok && fresh.entries.length > this.entries.length) {
@@ -724,6 +761,15 @@ export function fileAnchorSink(path) {
         if (lst.isSymbolicLink() || !lst.isFile())
           throw new Error("anchor path is not a regular file (fail-closed: refusing symlink/device/FIFO)");
       }
+      // Round-42: crash partial tail must not brick the sink forever:
+      // truncate an unparseable non-newline-terminated final line.
+      try { const rawB = readRegularBufferSync(path);
+        if (rawB.length && rawB[rawB.length - 1] !== 10) {
+          const cutB = rawB.lastIndexOf(10) + 1;
+          let tailOk = false; try { const x = parseActionJson(rawB.subarray(cutB).toString("utf8")); tailOk = !!x?.head; } catch {}
+          if (!tailOk) { const fdT = openRegularSync(path, fsConstants.O_RDWR);
+            try { ftruncateSync(fdT, cutB); fsyncSync(fdT); } finally { closeSync(fdT); } }
+        } } catch (e) { if (!existsSync(path)) {} else throw e; }
       const fd = openRegularSync(path, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND, 0o600);
       try {
         try { fchmodSync(fd, 0o600); } catch {}

@@ -148,8 +148,9 @@ test("r39-7: allowlist laundering refused; snapshot seal rules", () => {
   // hand-forged digest-only snapshots are refused (see round40 test).
   const a = new AllowlistStore(["a.example.com", "b.example.com"], 5).current();
   const b = new AllowlistStore(["b.example.com", "c.example.com"], 5).current();
-  assert.deepEqual(mergePolicies({ allowedHosts: a }, { allowedHosts: b }).allowedHosts,
-    ["b.example.com"]);
+  const subset = mergePolicies({ allowedHosts: a }, { allowedHosts: b }).allowedHosts;
+  assert.equal(subset.version, 5); // round42: subset keeps version signal
+  assert.deepEqual(subset.hosts, ["b.example.com"]);
   // Unchanged single snapshot keeps its seal.
   const single = mergePolicies({ allowedHosts: a }).allowedHosts;
   assert.equal(single.version, 5);

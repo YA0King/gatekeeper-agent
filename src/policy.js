@@ -379,7 +379,7 @@ export function isSensitiveKey(k, value) { try { k = typeof k === 'string' ? k :
       && typeof value === "string" && value.length < 64) return false; // pagination token
   const joined0 = tokens.join("");
   if (/(client|consumer|developer|license|activation|product|serial)key$/.test(joined0)
-      || ["passcode","securitycode","accesscode","logincode","resetcode","confirmationcode","securityanswer","recoveryanswer","verificationcode","authenticatorcode","onetimecode","backupcode","2facode","totpcode","otpcode","seedphrase","recoveryphrase"].includes(joined0))
+      || ["passcode","securitycode","accesscode","logincode","resetcode","confirmationcode","securityanswer","recoveryanswer","verificationcode","authenticatorcode","onetimecode","backupcode","2facode","totpcode","otpcode","seedphrase","recoveryphrase","imsi","vin","medicalrecordnumber","licenseplate","faceembedding","voiceembedding","maidenname","what3words"].includes(joined0))
     return !(value == null || typeof value === "boolean" || (typeof value === "string" && !value.trim()));
   const hit = tokens.some((t) => SENSITIVE_TOKENS.has(t) || /^(password|passwd|token|secret|apikey|pin|otp)\d+$/.test(t));
   if (!hit) return false;
@@ -842,17 +842,23 @@ export const SNAPSHOT_ERROR = Object.freeze({ __gatekeeper_snapshot_error: true 
 // oversized strings keep distinct digests). Evaluate/scan hold the
 // marker; ApprovalStore refuses to bind it (not executable as approved).
 export const MAX_SNAPSHOT_STRING = 262_144;
+const _bigStringDigestCache = new Map();
 export function streamingStringDigest(s) {
+  if (s.length > 65_536) { const hit = _bigStringDigestCache.get(s); if (hit) return hit; }
   const h = createHash("sha256");
   for (let i = 0; i < s.length; i += 65_536) h.update(s.slice(i, i + 65_536), "utf16le");
-  return h.digest("hex");
+  const out = h.digest("hex");
+  if (s.length > 65_536) { if (_bigStringDigestCache.size >= 16) _bigStringDigestCache.clear(); _bigStringDigestCache.set(s, out); }
+  return out;
 }
 const oversizedStringMarker = (s) => Object.freeze({
   __gatekeeper_oversized_string: true, length: s.length, digest: streamingStringDigest(s) });
 export function snapshotAction(value, depth = 0, seen = new WeakMap(), budget = { n: 0 }) {
   if (++budget.n > (budget.limit ?? 12000)) return DEPTH_EXCEEDED;
   if (typeof value === "function" || typeof value === "symbol") return SNAPSHOT_ERROR;
-  if (typeof value === "string" && value.length > MAX_SNAPSHOT_STRING) return oversizedStringMarker(value);
+  if (typeof value === "string") { budget.bytes = (budget.bytes || 0) + value.length;
+    if (budget.bytes > 1_000_000) return DEPTH_EXCEEDED;
+    if (value.length > MAX_SNAPSHOT_STRING) return oversizedStringMarker(value); }
   if (value === null || typeof value !== "object") return value;
   if (seen.has(value)) return seen.get(value); // DAG shared ref: already validated+copied; enumerating its keys again is the quadratic blowup
   // round40: a cloned Date stays mutable via setTime (freeze cannot stop
@@ -890,7 +896,9 @@ export function snapshotAction(value, depth = 0, seen = new WeakMap(), budget = 
     try { const val = value[k];
       if (val === null || (typeof val !== "object" && typeof val !== "function" && typeof val !== "symbol")) {
         if (++budget.n > (budget.limit ?? 12000)) { out[k] = DEPTH_EXCEEDED; }
-        else out[k] = typeof val === "string" && val.length > MAX_SNAPSHOT_STRING ? oversizedStringMarker(val) : val;
+        else if (typeof val === "string") { budget.bytes = (budget.bytes || 0) + val.length;
+          out[k] = budget.bytes > 1_000_000 ? DEPTH_EXCEEDED : val.length > MAX_SNAPSHOT_STRING ? oversizedStringMarker(val) : val; }
+        else out[k] = val;
       } else out[k] = snapshotAction(val, depth + 1, seen, budget);
     } catch { out[k] = SNAPSHOT_ERROR; }
   }
@@ -2803,6 +2811,17 @@ function scanPayloadSnap(snap) {
         try { const buf = Buffer.from(b, "base64"); const sw = Buffer.alloc(buf.length - buf.length % 2);
           for (let i = 0; i + 1 < buf.length; i += 2) { sw[i] = buf[i + 1]; sw[i + 1] = buf[i]; }
           return sw.toString("utf16le"); } catch { return _; } }));
+      if (/\+[A-Za-z0-9+/]{8,}(?=$|\s)/.test(str)) push(str.replace(/\+([A-Za-z0-9+/]{8,})(?=$|\s)/g, (_, b) => {
+        try { const buf = Buffer.from(b, "base64"); const sw = Buffer.alloc(buf.length - buf.length % 2);
+          for (let i = 0; i + 1 < buf.length; i += 2) { sw[i] = buf[i + 1]; sw[i + 1] = buf[i]; }
+          return sw.toString("utf16le"); } catch { return _; } })); // round42 UTF-7 no trailing dash
+      if (str.includes("=ybegin") || (str.length >= 16 && [...str].filter((c) => c.charCodeAt(0) > 126).length >= str.length * 0.3)) {
+        const body = str.replace(/=ybegin[^\r\n]*(\r\n|\n)?/g, "").replace(/=yend[^\r\n]*/g, "").replace(/[\r\n]/g, "");
+        const bytes = []; for (let i = 0; i < body.length; i++) { let c = body.charCodeAt(i);
+          if (c === 61 && i + 1 < body.length) c = body.charCodeAt(++i) - 64;
+          bytes.push((c - 42) & 0xff); }
+        push(Buffer.from(bytes).toString("utf8")); // round42 yEnc
+      }
       { const qp = str.replace(/=\r?\n/g, "");
         if (qp !== str) push(qp); // QP soft break inside a plain secret (round33)
         if (/(=[0-9A-Fa-f]{2}){4,}/.test(qp)) push(qp.replace(/=([0-9A-Fa-f]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))); }
@@ -4673,7 +4692,8 @@ export function mergePolicies(...policies) {
   // constraint, not unconstrained — merge({maxAutoAmountUsd:1000},{})
   // must not keep the loosened cap (maxPayload/redirect already
   // behaved this way; the other dimensions silently did not).
-  if (snaps.length > 1 && snaps.some((p) => p && Object.keys(p).length === 0))
+  const hasEmptyPartner = snaps.length > 1 && snaps.some((p) => p && Object.keys(p).length === 0);
+  if (hasEmptyPartner)
     snaps.push(snapshotAction(DEFAULT_POLICY, 0, new WeakMap(), { n: 0, limit: 200_000 }));
   for (const p of snaps) for (const k of Object.keys(p ?? {}))
     if (!POLICY_KEYS.has(k)) throw new TypeError(`unknown policy key '${redactString(String(k).slice(0, 64))}' (config fail-closed: typo'd deny/allow lists must not vanish)`);
@@ -4754,7 +4774,7 @@ export function mergePolicies(...policies) {
   const mergedHosts = (() => {
     // Round-40: an explicit empty {} partner is the DEFAULT constraint
     // on hosts too (DEFAULT allowedHosts:null = no host approved).
-    if (policies.length > 1 && policies.some((p) => Object.keys(p).length === 0)) return [];
+    if (hasEmptyPartner) return [];
     if (!hosts.length) return [];
     const baseOf = (e) => e.startsWith("*.") ? e.slice(2) : e;
     const isSub = (host, parent) => host !== parent && host.endsWith("." + parent);
@@ -4768,10 +4788,10 @@ export function mergePolicies(...policies) {
       }
       if (hw) return isSub(g, baseOf(h)) ? g : null;
       if (gw) return isSub(h, baseOf(g)) ? h : null;
-      // Legacy narrowing: bare parent intersected with a descendant
-      // exact/wildcard entry keeps only the descendant (never widens).
-      if (isSub(g, h)) return g;
-      if (isSub(h, g)) return h;
+      // Round-42: bare entries are EXACT; legacy narrowing only for
+      // tenant/public-suffix intersection fragments.
+      if (isSub(g, h) && (isPublicSuffix(h) || SERVICE_TENANT_PARENTS.has(h))) return g;
+      if (isSub(h, g) && (isPublicSuffix(g) || SERVICE_TENANT_PARENTS.has(g))) return h;
       return null;
     };
     let acc = [...hosts[0]];
@@ -4818,6 +4838,15 @@ export function mergePolicies(...policies) {
           digest: createHash("sha256").update(JSON.stringify({ version: versions[0], hosts: hostsSorted })).digest("hex") };
         if (typeof hostSnaps[0].allowedHosts.mac === "string") out.mac = hostSnaps[0].allowedHosts.mac;
         return Object.freeze(out);
+      }
+      const snapVersions = versions.filter((v) => Number.isSafeInteger(v) && v >= 0);
+      if (snapVersions.length) { // round42: subset keeps version signal
+        const version = Math.min(...snapVersions);
+        const hostsSorted = [...mergedHosts].sort();
+        const out = { version, hosts: Object.freeze(hostsSorted),
+          digest: createHash("sha256").update(JSON.stringify({ version, hosts: hostsSorted })).digest("hex") };
+        const key = allowlistMacKey(); if (key) out.mac = snapshotMac(version, hostsSorted, key);
+        const frozen = Object.freeze(out); _issuedSnapshots.add(frozen); return frozen;
       }
       return Object.freeze(mergedHosts);
     })(),
@@ -5407,7 +5436,12 @@ function snapshotMac(version, hosts, key) {
 // cross-process path). Serialized/forged snapshots fail closed.
 function snapshotAuthentic(snap, normHosts, originalRef) {
   if (!snap || typeof snap !== "object") return false;
-  if (originalRef && typeof originalRef === "object" && _issuedSnapshots.has(originalRef)) return true;
+  if (originalRef && typeof originalRef === "object" && _issuedSnapshots.has(originalRef)) {
+    const origHosts = Array.isArray(originalRef.hosts)
+      ? [...new Set(originalRef.hosts.map(normalizeAllowlistEntry))].sort() : null;
+    if (originalRef.version === snap.version && originalRef.digest === snap.digest
+        && origHosts && origHosts.join("\n") === [...normHosts].sort().join("\n")) return true;
+  } // round42: brand binds to this snapshot, getter flip cannot borrow it
   if (_issuedSnapshots.has(snap)) return true;
   const key = allowlistMacKey();
   if (!key || typeof snap.mac !== "string") return false;
@@ -5792,7 +5826,12 @@ const DC_FIELD = { diagnosis:"health", patientid:"identity", medicalrecord:"heal
   health:"health", medical:"health", diagnosis:"health", financial:"financial",
   identity:"identity", location:"location", biometric:"biometric", credentials:"credentials",
   passport:"identity", salary:"financial", bank:"financial", card:"financial",
-  wallet:"financial", crypto:"financial", email:"identity", phone:"identity" };
+  wallet:"financial", crypto:"financial", email:"identity", phone:"identity",
+  faceembedding:"biometric", voiceembedding:"biometric", facevector:"biometric", voicevector:"biometric",
+  medicalrecordnumber:"health", medicalrecordno:"health", patientrecordnumber:"health",
+  imsi:"identity", vin:"identity", licenseplate:"identity", licenceplate:"identity",
+  what3words:"location", maidenname:"identity", securityquestionanswer:"identity",
+  securityanswer:"identity", mothersmaidenname:"identity" };
 const CODE_LANG_KEYS = new Set(["python","python3","javascript","typescript","ruby","perl","java","golang","rust","lua","groovy","kotlin","swift","objc","objectivec","csharp","cpp","assembly","scala","haskell","erlang","elixir","clojure","dart","julia","matlab","octave","fortran","cobol","pascal","ada","vhdl","verilog","solidity","move","cairo","php","go","node","deno","wasmcode","bytecode","machinecode","nativecode","compiledcode","objectcode"]);
 const FETCH_BODY_KEYS = new Set(["content","message","fields","formfields","formvalues","envelope","packet","frame","chunk","segment","part","attachment","filecontent","filedata","uploaddata","binarydata","rawdata","blobdata","streamdata","bufferdata","chatmessage","smsbody","notificationbody","webhookbody","callbackbody","eventbody","textpayload","datapayload","messagebody","emailbody"]);
 function collectNested(action, opts = {}) {
@@ -6376,6 +6415,8 @@ function collectNested(action, opts = {}) {
     if (depth > MAX_DEPTH) { tooDeep = true; return; }
     if (typeof v === "string") { bytes += Buffer.byteLength(v, "utf8"); egressTotalChars += Buffer.byteLength(v, "utf8"); scannedChars += v.length; // egress counts UTF-8 BYTES, not UTF-16 chars (round37: é x5000 = 10000 bytes)
       if (scannedChars > 262_144) tooDeep = true; return; }
+    if (typeof v === "number" || typeof v === "boolean" || v === null || typeof v === "bigint") {
+      const n = String(v).length + 1; bytes += n; egressTotalChars += n; return; }
     if (Array.isArray(v)) { if (v.length > 10000) egressOverflow();
       for (const x of v.slice(0, 10000)) countOnly(x, depth + 1); return; }
     if (v && typeof v === "object") { const es = Object.entries(v);
@@ -6393,6 +6434,8 @@ function collectNested(action, opts = {}) {
       if (v?.__gatekeeper_oversized_string === true) egressTotalChars += v.length || 0; return; }
     if (depth > MAX_DEPTH) { tooDeep = true; return; }
     const nk = key ? aliasedNormKey(key) : "";
+    if (typeof v === "number" || typeof v === "boolean" || v === null || typeof v === "bigint") {
+      const n = String(v).length + 1; bytes += n; egressTotalChars += n; }
     if (typeof v === "string") {
       if (v.length > 131_072) { bytes += v.length; tooDeep = true; return; } // oversized: held by size cap; scanning/byte-counting it is the DoS
       bytes += Buffer.byteLength(v, "utf8");
@@ -7217,9 +7260,12 @@ function collectNested(action, opts = {}) {
           else if (Number.isFinite(a) && !amtCounted && q >= 1 && a !== 0) pushAmount("amount", Math.abs(a) * q, "extra");
           else if (q < 0) { amounts.push(Infinity); amountMeta.push({ key: nk, kind: "inf", chain: [...objChain] }); }
         }
+        if (!amtE && scaleE) { const vE = findNorm(["value","val"]); if (vE && Number.isFinite(parseAmountString(vE[1]))) { amtE = vE; amtCounted = false; } }
         if (amtE && scaleE) {
           const sv = String(scaleE[1]).toLowerCase();
-          const factor = /thousand|k$/.test(sv) ? 1000 : /million|m$/.test(sv) ? 1e6 : /hundred/.test(sv) ? 100
+          const factor = /billion|bn\s*(usd|dollars?)?$|^bn\b/.test(sv) ? 1e9
+            : /million|musd|m\s*(usd|dollars?)$|m$/.test(sv) ? 1e6
+            : /thousand|kusd|k\s*(usd|dollars?)$|k$/.test(sv) ? 1000 : /hundred/.test(sv) ? 100
             : sv.includes("亿") || sv.includes("億") ? 1e8 : sv.includes("万") || sv.includes("萬") ? 1e4 : sv.includes("千") ? 1000 : sv.includes("百") ? 100 : 1;
           const a = Number(String(amtE[1]).replace(/[$,]/g, ""));
           if (factor > 1 && Number.isFinite(a)) pushAmount("amount", Math.abs(a) * (factor - 1), "extra");
@@ -7666,7 +7712,8 @@ function resolveAllowlist(allowedRaw, allowSnap, cacheRef) {
   const snapKeys = allowSnap ? Object.keys(allowSnap).sort().join(",") : "";
   if (cacheRef && typeof cacheRef === "object") {
     const hit = _allowlistCache.get(cacheRef);
-    if (hit && hit.version === version && hit.digest === (allowSnap?.digest ?? null)
+    const keyFp = allowlistMacKey() ? createHash("sha256").update(allowlistMacKey()).digest("hex") : null;
+    if (hit && hit.keyFp === keyFp && hit.version === version && hit.digest === (allowSnap?.digest ?? null)
         && hit.mac === (allowSnap?.mac ?? null) && hit.snapKeys === snapKeys
         && hit.rawCopy.length === allowedRaw.length
         && hit.rawCopy.every((h, i) => h === allowedRaw[i])) return hit.result;
@@ -7688,7 +7735,7 @@ function resolveAllowlist(allowedRaw, allowSnap, cacheRef) {
   }
   const result = { allowedSet: new Set(allowed), malformed, digestBad, version };
   if (cacheRef && typeof cacheRef === "object")
-    _allowlistCache.set(cacheRef, { rawCopy: [...allowedRaw], version, digest: allowSnap?.digest ?? null, mac: allowSnap?.mac ?? null, snapKeys, result });
+    _allowlistCache.set(cacheRef, { rawCopy: [...allowedRaw], version, digest: allowSnap?.digest ?? null, mac: allowSnap?.mac ?? null, snapKeys, keyFp: allowlistMacKey() ? createHash("sha256").update(allowlistMacKey()).digest("hex") : null, result });
   return result;
 }
 
@@ -8254,6 +8301,13 @@ export function evaluateRedirectHop(opts = {}) { const { from, location, policy 
 // expectedVersion gives compare-and-swap against lost updates. Private/
 // local/invalid hosts can never be published (SSRF guard cannot be
 // allowlisted away). Snapshots are frozen and carry a content digest.
+export function preservePolicySnapshot(policy) {
+  const snap = snapshotAction(policy, 0, new WeakMap(), { n: 0, limit: 200_000 });
+  try { const orig = policy?.allowedHosts;
+    if (orig && typeof orig === "object" && _issuedSnapshots.has(orig) && snap && typeof snap === "object")
+      return Object.freeze({ ...snap, allowedHosts: orig }); } catch {}
+  return snap;
+} // round42: createGate snapshot must not strip allowlist brand
 export class AllowlistStore {
   #snap; #key;
   constructor(hosts = [], version = 0, opts = {}) {

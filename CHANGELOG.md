@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — round 42 hunters A/B/C
+- Brand binding: getter flip cannot borrow a legit snapshot brand for a forged snapshot (evaluate+merge); merge exact bare parent no longer widens to subdomain (tenant/public-suffix fragment narrowing kept); merge subset keeps version signal; HMAC key rotation invalidates allowlist cache; createGate preserves store brand.
+- Snapshot byte budget + shared big-string digest cache; scan budget kept 5000ms (halving broke benign-token budget test, reverted).
+- Spend overflow saturates at 1e15, totals prune back; pending release exact.
+- Audit: lock fencing before write/truncate, steal/release token verification, size-unchanged check under lock, recover via O_NOFOLLOW fd + byte offsets + fsync, cross-entry secret shard blanking, anchor partial-tail recovery, analytics duplicate verify cut.
+- Encodings: yEnc and UTF-7 without trailing dash; egress counts numbers/booleans/null; unit scale kUSD/MUSD/bn USD/thousand USD; identity fields face/voice embedding, medicalRecordNumber, imsi, vin, licensePlate, what3words, maidenName.
+- DeepSeek review: two calls 14048 tokens, empty content, recorded reviews/review-deepseek-round42-20261223.md (not counted as review). Jarvis paused.
+- Tests 531 -> 539 (test/dig-round42-20261223.test.js, 8 tests).
+
 ## Unreleased — round 41b hunter A/B + DeepSeek identity review
 - name identity: both-allowlisted name mismatch holds (round40 tool
   rule); name checked even when type derives from tool; non-string

@@ -42,7 +42,7 @@ test("r16: merge benign dataClass, sensitive umbrella, framework wrappers", () =
   assert.equal(d({ functionCall: { name: "search", args: { query: "cats" } } }), "allow");
   assert.equal(d({ toolName: "search", args: { query: "cats" } }), "allow");
   assert.equal(d({ action: "search", action_input: "cats" }), "allow");
-  assert.deepEqual(mergePolicies({ ...P, allowedHosts: ["example.com"] }, { ...P, allowedHosts: ["api.example.com"] }).allowedHosts, ["api.example.com"]);
+  assert.deepEqual(mergePolicies({ ...P, allowedHosts: ["example.com"] }, { ...P, allowedHosts: ["api.example.com"] }).allowedHosts, null);
 });
 
 test("r16: encoding depth (pct, brotli, unicode digits, char-code variants, nested bytes)", () => {

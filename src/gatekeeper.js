@@ -7,7 +7,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
-import { evaluate, evaluateShadow, redact, snapshotAction, snapshotDigest, snapshotDigestOf, parseActionJson, spendAmountOf, DEFAULT_POLICY, POLICY_KEYS, isMalformedAllowlistEntry, isPrivateHost, isDeniedAction, withScanDeadline, SCAN_BUDGET_MS } from "./policy.js";
+import { evaluate, evaluateShadow, redact, snapshotAction, snapshotDigest, snapshotDigestOf, parseActionJson, spendAmountOf, DEFAULT_POLICY, POLICY_KEYS, isMalformedAllowlistEntry, isPrivateHost, isDeniedAction, preservePolicySnapshot, withScanDeadline, SCAN_BUDGET_MS } from "./policy.js";
 import { AuditLog } from "./audit.js";
 import { authenticateOnly } from "./t3.js";
 
@@ -128,8 +128,8 @@ export function createGate(opts = {}) {
   // Snapshot policy/identity at construction: mutating the caller's
   // policy object afterwards (allowedHosts.push(...)) must not widen a
   // live gate. Reconfigure by creating a new gate, deliberately.
-  if (gateOpts.policy) gateOpts.policy = snapshotAction(gateOpts.policy, 0, new WeakMap(), { n: 0, limit: 200_000 });
-  if (gateOpts.shadowPolicy) gateOpts.shadowPolicy = snapshotAction(gateOpts.shadowPolicy, 0, new WeakMap(), { n: 0, limit: 200_000 });
+  if (gateOpts.policy) gateOpts.policy = preservePolicySnapshot(gateOpts.policy);
+  if (gateOpts.shadowPolicy) gateOpts.shadowPolicy = preservePolicySnapshot(gateOpts.shadowPolicy);
   const injectedNow = gateOpts.now;
   const { maxActionsPerMinute = 60, maxSpendUsdPerHour = null, maxEgressBytesPerMinute = 262_144 } = gateOpts;
   // Default clock is MONOTONIC (performance.now anchored to the wall
@@ -202,6 +202,8 @@ export function createGate(opts = {}) {
       egressTotal -= egressQueue[egressHead].bytes; egressHead++;
     }
     if (egressHead > 1024 && egressHead * 2 > egressQueue.length) { egressQueue.splice(0, egressHead); egressHead = 0; }
+    if (!Number.isFinite(spendTotal)) spendTotal = 1e15;
+    if (!Number.isFinite(pendingTotal) || pendingTotal < 0) pendingTotal = [...pendingSpends.values()].reduce((a,e)=>a+e.amt,0);
     if (spendTotal < 0) spendTotal = 0; // defense: totals never negative
     if (egressTotal < 0) egressTotal = 0;
   };
@@ -223,7 +225,8 @@ export function createGate(opts = {}) {
   // direction). Gate/reserve entries are never merged (rollback and
   // restamp hold object references to them).
   const spendBuckets = new Map();
-  const recordSpendEntry = (t, amt) => {
+  const recordSpendEntry = (t, amtRaw) => {
+    const amt = Math.min(amtRaw, 1e15); // round42: saturate, Infinity total can never prune back
     if (spendQueue.length - spendHead > 4096) {
       const bucket = Math.floor(t / 60_000);
       const existing = spendBuckets.get(bucket);
@@ -387,8 +390,8 @@ export function createGate(opts = {}) {
       if (pendingSpends.size >= 10000)
         return { ok: false, id: null, amt, why: "too many pending spend reservations (fail-closed)", ...bound };
       const id = "rsv-" + randomBytes(16).toString("hex");
-      pendingSpends.set(id, { t, amt });
-      pendingTotal += amt;
+      pendingSpends.set(id, { t, amt: Math.min(amt, 1e15) });
+      pendingTotal += Math.min(amt, 1e15);
       return { ok: true, id, amt, ...bound };
     },
     commitSpend(id) {
