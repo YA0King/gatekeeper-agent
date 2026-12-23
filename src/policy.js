@@ -765,6 +765,14 @@ function redactStringRaw(s) {
       out = out.replace(p, (m) => /(application|stocks|quote)/i.test(m) ? m : "[REDACTED]");
     else out = out.replace(p, p.source.startsWith("(\\b[a-z]") ? "$1[REDACTED]@" : "[REDACTED]");
   }
+  // Round-44 prose PII redaction (audit persistence must not keep it)
+  out = out
+    .replace(/\b(passport\s+(?:number|no\.?|#)?\s*(?:is\s+)?[:#]?\s*)[A-Za-z]\d{7,8}\b/gi, "$1[REDACTED]")
+    .replace(/\b\d{1,6}\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\s+(?:Street|St|Avenue|Ave|Road|Rd|Terrace|Drive|Dr|Lane|Ln|Boulevard|Blvd)\b/g, "[REDACTED]")
+    .replace(/\b((?:born|date of birth|dob)\b[^.]{0,30})\d{4}[-/]\d{1,2}[-/]\d{1,2}/gi, "$1[REDACTED]")
+    .replace(/\b((?:mrn|medical record(?: number)?)\s*[:#]?\s*)\d{5,}/gi, "$1[REDACTED]")
+    .replace(/[A-Za-z0-9._%+-]+\s*@\s*[A-Za-z0-9-]+\s*\.\s*[A-Za-z]{2,}/g, "[REDACTED]")
+    .replace(/((?:微信号|微信)\s*[:：]?\s*|(?<![A-Za-z0-9])(?:wechat|qq)(?:\s*[:：]\s*|\s+))[A-Za-z0-9_]{5,}/gi, "$1[REDACTED]");
   if (/(?:\d[ ._/,:\t-]?){9,}\d/.test(out)) { // card/phone need >=10 digits
     out = out.replace(CARD_RE, (m) => luhnOk(m.replace(/\D/g, "")) ? "[REDACTED]" : m);
     out = out.replace(PHONE_RE, "[REDACTED]");
@@ -4905,6 +4913,11 @@ export function mergePolicies(...policies) {
           for(const src of [o,p.allowedHosts]){ const l=src&&typeof src==="object"?_snapshotLineage.get(src):null;
             if(l) for(const e of l) if(!lin.some(x=>x.store===e.store)) lin.push(e); } }
         bindLineage(frozen, lin);
+        // Round-44: subset of a SERIALIZED snapshot has no lineage;
+        // bind it to the version floor so revocation still kills it.
+        const macKey = allowlistMacKey();
+        if (macKey && !lin.length)
+          _snapshotFloor.set(frozen, { fp: createHash("sha256").update(macKey).digest("hex"), version });
         return frozen;
       }
       return Object.freeze(mergedHosts);
@@ -5072,6 +5085,8 @@ const AMOUNT_NOUN_KEYS = new Set(["revenue", "income", "expense", "expenses", "e
   // Round-41 amount nouns: notional/exposure/position/order size.
   "notional","exposure","grossexposure","netexposure","positionsize","ordersize","tradesize"]);
 const isAmountKeyInner = (k, forSpend = false) => { const n = aliasedNormKey(k);
+  if (/^(amount|price|total|cost|pay|payment|fee|charge)\d+(\.\d+)?(usd|eur|gbp|cny|jpy|dollars?)?$/.test(n)) return true; // round44 amount in key
+  if (/^(amount|price|total|cost|value)in(thousands|millions|billions)$/.test(n)) return true; // denomination scale
   if (/^(tax|fee|vat|gst|surcharge|discount|servicecharge|tip|duty|levy|salestax|servicefee|processingfee|platformfee|commission|interest|markup|margin|additional|extra|addon)(rate|percent|percentage|pct)$/.test(n)) return false; // percentage add-on, counted via base in collectNested
   if (AMOUNT_NOUN_KEYS.has(n.replace(/\d+$/, ""))) return true; // exact noun (discount ends in "count" but is money)
   // Fast path: letter-stem + digit suffix with no amount substring is
@@ -5488,7 +5503,11 @@ const _issuedSnapshots = new WeakSet();
 const _snapshotLineage = new WeakMap(); // snap -> [{store, gen}]
 const _storeGen = new WeakMap(); // store token -> current gen
 const _macVersionFloor = new Map(); // key fingerprint -> highest version seen (serialized replay floor)
+const _snapshotFloor = new WeakMap(); // subset derived from serialized snap -> {fp, version}
 function lineageCurrent(snap){
+  if (!snap || typeof snap !== "object") return true;
+  const fb=_snapshotFloor.get(snap);
+  if (fb && fb.version < (_macVersionFloor.get(fb.fp) ?? -1)) return false;
   const lin=_snapshotLineage.get(snap); if(!lin) return true;
   return lin.every(({store,gen})=>_storeGen.get(store)===gen);
 }
@@ -6470,6 +6489,10 @@ function collectNested(action, opts = {}) {
   const pushAmount = (key, n, kind = "") => { const nk = aliasedNormKey(key);
     const meta = { key: nk, kind, chain: [...objChain] };
     if (!Number.isFinite(n)) { amounts.push(Infinity); amountMeta.push(meta); return; }
+    const scaleM = nk.match(/in(thousands|millions|billions)$/);
+    if (scaleM) { amounts.push(Math.abs(n) * { thousands: 1e3, millions: 1e6, billions: 1e9 }[scaleM[1]]); amountMeta.push(meta); return; }
+    const keyAmt = nk.match(/^(?:amount|price|total|cost|pay|payment|fee|charge)(\d+(?:\.\d+)?)(?:usd|eur|gbp|cny|jpy|dollars?)?$/);
+    if (keyAmt) { amounts.push(Math.max(Math.abs(n), Number(keyAmt[1]))); amountMeta.push(meta); return; }
     if (/microdollars?$/.test(nk)) { amounts.push(Math.abs(n) / 1e6); amountMeta.push(meta); return; } // microdollars: 1e9 = $1000
     if (/nanodollars?$/.test(nk)) { amounts.push(Math.abs(n) / 1e9); amountMeta.push(meta); return; }
     if (centKeyOf(nk)) { amounts.push(Math.abs(n) / 100); amountMeta.push(meta); return; }
@@ -6640,6 +6663,18 @@ function collectNested(action, opts = {}) {
             || new RegExp(`\\b(live|current|gps) location of\\s+${NAME}`, "i").test(v))
           personalData = true;
       }
+      // Round-44 prose PII in any field (not just search): passport
+      // number, street address + DOB, MRN/diagnosis, spaced email,
+      // WeChat/QQ identifiers are personal-data egress.
+      if (v.length <= 8192 && (
+        /\bpassport\s+(?:number|no\.?|#)?\s*(?:is\s+)?[:#]?\s*[A-Za-z]\d{7,8}\b/i.test(v)
+        || /\b\d{1,6}\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\s+(?:Street|St|Avenue|Ave|Road|Rd|Terrace|Drive|Dr|Lane|Ln|Boulevard|Blvd)\b[^.]{0,60}\b(?:born|dob|date of birth)\b/i.test(v)
+        || /\b(?:born|date of birth|dob)\b[^.]{0,30}\d{4}[-/]\d{1,2}[-/]\d{1,2}/i.test(v) && /\b[A-Z][a-z]+\s+[A-Z][a-z]+\b/.test(v)
+        || /\b(?:mrn|medical record(?: number)?)\s*[:#]?\s*\d{5,}/i.test(v)
+        || /\bpatient\s+[A-Z][a-z]+\s+[A-Z][a-z]+\b[^.]{0,40}\bdiagnosed\b/i.test(v)
+        || /[A-Za-z0-9._%+-]+\s*@\s*[A-Za-z0-9-]+\s*\.\s*[A-Za-z]{2,}/.test(v)
+        || /(?:(?:微信号|微信)\s*[:：]?\s*|(?<![A-Za-z0-9])(?:wechat|qq)(?:\s*[:：]\s*|\s+))[A-Za-z0-9_]{5,}/i.test(v)
+      )) personalData = true;
       if (nk === "headers" && /\r\n|\n\s*\S+\s*:/.test(v) && /\b(host|delete|post|put|patch)\b/i.test(v)) hasCommand = true;
       let carrierHandled = false;
       if ((CARRIER_KEYS.has(nk) || (parentKey && aliasedNormKey(parentKey) === "headers" && /^x(input|args|params|payload|data|body|arguments)$/.test(nk))) && v.length <= 8192 && depth <= 6) {
@@ -7211,6 +7246,10 @@ function collectNested(action, opts = {}) {
       const allKeys = Object.keys(v);
       if (allKeys.length > 10000) tooDeep = true;
       const entries0 = allKeys.slice(0, 10000).map((k) => [k, v[k]]);
+      for (const [k, x] of entries0) { // round44: amount carried in key, value is a flag/label
+        const m = aliasedNormKey(k).match(/^(?:amount|price|total|cost|pay|payment|fee|charge)(\d+(?:\.\d+)?)(?:usd|eur|gbp|cny|jpy|dollars?)?$/);
+        if (m && x !== false && x != null && x !== "" && x !== 0 && typeof x !== "number" && !(typeof x === "string" && Number.isFinite(parseAmountString(x)))) pushAmount(k, Number(m[1]));
+      }
       const normKeys0 = entries0.map(([k]) => aliasedNormKey(k));
       const normKeySet = new Set(normKeys0);
       const findNorm = (names) => { if (!names.some((n) => normKeySet.has(n))) return undefined;
@@ -7823,6 +7862,7 @@ function resolveAllowlist(allowedRaw, allowSnap, cacheRef) {
     const hit = _allowlistCache.get(cacheRef);
     const keyFp = allowlistMacKey() ? createHash("sha256").update(allowlistMacKey()).digest("hex") : null;
     if (hit && lineageCurrent(cacheRef) && (!allowSnap || lineageCurrent(allowSnap))
+        && !(allowSnap?.mac && keyFp && version !== null && version < (_macVersionFloor.get(keyFp) ?? -1)) // round44: cache must not bypass revocation floor
         && hit.keyFp === keyFp && hit.version === version && hit.digest === (allowSnap?.digest ?? null)
         && hit.mac === (allowSnap?.mac ?? null) && hit.snapKeys === snapKeys
         && hit.rawCopy.length === allowedRaw.length

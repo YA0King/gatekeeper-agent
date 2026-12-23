@@ -6,6 +6,45 @@
 import { createHash, createHmac, timingSafeEqual, randomBytes } from "node:crypto";
 import { appendFileSync, readFileSync, existsSync, fsyncSync, openSync, closeSync, writeSync, statSync, lstatSync, fchmodSync, readSync, unlinkSync, truncateSync, ftruncateSync, renameSync, fstatSync, constants as fsConstants } from "node:fs";
 import { redact, scanPayload, parseActionJson, snapshotAction, streamingStringDigest } from "./policy.js";
+import { dirname } from "node:path";
+// Round-44: fsync parent directory after creating a file, else a
+// crash can lose the directory entry and a vanished audit log reads
+// as a valid empty chain.
+function fsyncDirSync(filePath) {
+  try { const fd = openSync(dirname(filePath) || ".", fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY || 0));
+    try { fsyncSync(fd); } finally { closeSync(fd); } } catch {}
+}
+function acquireAnchorLock(lockPath) {
+  const token = process.pid + ":" + randomBytes(8).toString("hex");
+  const deadline = Date.now() + 5000;
+  for (;;) {
+    try { const fd = openSync(lockPath, "wx", 0o600); writeSync(fd, token); fsyncDirSync(lockPath);
+      return { fd, lockPath, token }; }
+    catch (e) {
+      if (e.code !== "EEXIST") throw new Error("anchor lock unavailable (fail-closed)");
+      try { const age = Date.now() - lstatSync(lockPath).mtimeMs;
+        if (age > 30_000 || age < -60_000) {
+          const trash = lockPath + ".stale." + randomBytes(6).toString("hex");
+          renameSync(lockPath, trash);
+          const trashAge = Date.now() - lstatSync(trash).mtimeMs;
+          if (trashAge <= 30_000 && trashAge >= -60_000) {
+            try { if (!existsSync(lockPath)) renameSync(trash, lockPath); else unlinkSync(trash); } catch {}
+          } else { try { unlinkSync(trash); } catch {} }
+          continue;
+        } } catch {}
+      if (Date.now() > deadline) throw new Error("anchor lock unavailable (fail-closed): held over 5s");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
+  }
+}
+function releaseAnchorLock(lock) {
+  try { closeSync(lock.fd); } catch {}
+  try { const trash = lock.lockPath + ".rel." + randomBytes(6).toString("hex");
+    renameSync(lock.lockPath, trash);
+    if (readRegularSync(trash, 4096) === lock.token) unlinkSync(trash);
+    else if (!existsSync(lock.lockPath)) renameSync(trash, lock.lockPath);
+  } catch {}
+}
 
 const GENESIS = "0".repeat(64);
 
@@ -117,7 +156,7 @@ function readRegularBufferSync(path, cap = 268_435_456) {
 export class AuditLog {
   // opts: { hmacKey } — or pass the key string directly as 2nd arg.
   constructor(path = null, opts = {}) {
-    this.path = path; this.entries = []; this.lastHash = GENESIS; this.corrupt = null; this.fileSize = null; this._verifyCache = null;
+    this.path = path; this.entries = []; this.lastHash = GENESIS; this.corrupt = null; this.fileSize = null; this._verifyCache = null; this._fileHasher = createHash("sha256"); // round44: exact known file bytes
     if (path !== null && path !== undefined && typeof path !== "string") throw new TypeError("audit path must be a string or null");
     if (typeof path === "string" && !path.trim())
       throw new TypeError("audit path must not be empty/whitespace (config fail-closed: pass null for the in-memory log, never a silent one)");
@@ -151,7 +190,8 @@ export class AuditLog {
       if (!st.isFile()) throw new Error("audit path is not a regular file (fail-closed: refusing device/FIFO/directory)");
       const loadCap = 268_435_456; // maxFileBytes is the APPEND/rotate cap; read-only verify must still load an over-cap chain
       if (st.size > loadCap) throw new Error("audit file exceeds load cap — rotate/anchor before loading (fail-closed)");
-      const raw = readRegularSync(path, loadCap).replace(/^\uFEFF/, "");
+      const rawBuf = readRegularBufferSync(path, loadCap); this._fileHasher.update(rawBuf);
+      const raw = rawBuf.toString("utf8").replace(/^\uFEFF/, "");
       const rawLines = raw.split("\n");
       if (raw.endsWith("\n")) rawLines.pop(); // the trailing delimiter, not a blank record
       // Blank lines BETWEEN entries are tamper; trailing blank/CRLF
@@ -163,7 +203,7 @@ export class AuditLog {
         this.corrupt = { line: 0, why: "whitespace-only audit file (not a valid empty chain)", incompleteTail: true };
       else if (blankAt >= 0) // round40: inserted blank lines are undetected tampering if filtered
         this.corrupt = { line: blankAt, why: `blank line at line ${blankAt + 1} (malformed audit file, fail-closed)` };
-      this.fileSize = statSync(path).size;
+      this.fileSize = rawBuf.length;
       // Record EVERY unparseable line: a garbage line in the middle plus
       // a partial tail must not collapse into "incomplete tail" — the
       // tail marker overwriting the middle corruption let recover()
@@ -275,7 +315,7 @@ export class AuditLog {
         this.#assertLock(lock);
         const fd0 = openRegularSync(this.path, fsConstants.O_RDWR);
         try { ftruncateSync(fd0, 0); fsyncSync(fd0); } finally { closeSync(fd0); }
-        this.corrupt = null; this.fileSize = 0; this._badLines = [];
+        this.corrupt = null; this.fileSize = 0; this._badLines = []; this._fileHasher = createHash("sha256");
         return { ok: true, droppedChars: raw.length, entries: 0, head: this.lastHash };
       }
       if (raw.endsWith("\n")) return { ok: false, why: "no incomplete tail on disk (fail-closed)" };
@@ -305,7 +345,7 @@ export class AuditLog {
       if (fresh.corrupt || fresh.entries.length !== this.entries.length || fresh.lastHash !== this.lastHash)
         return { ok: false, why: "post-recovery verification failed (fail-closed; corrupt state retained)" };
       this.entries = fresh.entries; this.lastHash = fresh.lastHash;
-      this.fileSize = fresh.fileSize; this._badLines = [];
+      this.fileSize = fresh.fileSize; this._badLines = []; this._fileHasher = fresh._fileHasher?.copy() ?? null;
       const dropped = raw.length - cut;
       this.corrupt = null;
       this._cacheVerify(true);
@@ -494,7 +534,7 @@ export class AuditLog {
             && (this.entries.length === 0 || fresh.entries[this.entries.length - 1]?.hash === this.lastHash);
           if (fresh.corrupt || !extendsUs)
             throw new Error("audit file changed externally and does not extend our chain — refusing to fork");
-          this.entries = fresh.entries; this.lastHash = fresh.lastHash; this.fileSize = fresh.fileSize;
+          this.entries = fresh.entries; this.lastHash = fresh.lastHash; this.fileSize = fresh.fileSize; this._fileHasher = fresh._fileHasher?.copy() ?? null;
           diskVerified = true; // fresh ctor already verified the on-disk chain; _diskMatchesMemory would re-verify it all again under the lock
           this._cacheVerify(true);
           entry.seq = this.entries.length; entry.prev = this.lastHash;
@@ -565,7 +605,7 @@ export class AuditLog {
             this.#assertLock(lock);
             const fdW = openRegularSync(this.path, fsConstants.O_RDWR);
             try { ftruncateSync(fdW, end); fsyncSync(fdW); } finally { closeSync(fdW); }
-            cur = end; this.fileSize = end;
+            cur = end; this.fileSize = end; this._fileHasher = null; // truncated: known-bytes hash no longer describes file
           }
         }
         let prefix = "";
@@ -581,7 +621,9 @@ export class AuditLog {
         if (curNow !== cur) throw new Error("audit file changed under lock — refusing to fork chain (fail-closed)");
         if (this.maxFileBytes !== null && curNow + lineBytes > this.maxFileBytes)
           throw new Error("audit append would exceed maxFileBytes — rotate: anchor a checkpoint, start a new log (fail-closed)");
+        const auditExisted = existsSync(this.path);
         const fd = openRegularSync(this.path, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND, 0o600); // audit metadata is owner-only; never follow a swapped-in symlink, never block on a FIFO
+        if (!auditExisted) fsyncDirSync(this.path);
         try {
           try { fchmodSync(fd, 0o600); } catch {} // tighten pre-existing 0644 files too
           const buf = Buffer.from(line);
@@ -589,6 +631,7 @@ export class AuditLog {
           while (off < buf.length) { const n = writeSync(fd, buf, off, buf.length - off); if (n <= 0) throw new Error("audit write made no progress (fail-closed)"); off += n; }
           fsyncSync(fd);
         } finally { closeSync(fd); }
+        if (this._fileHasher && (this.fileSize ?? 0) === curNow) this._fileHasher.update(Buffer.from(line)); else if ((this.fileSize ?? 0) !== curNow) this._fileHasher = null;
         this.fileSize = curNow + lineBytes;
       } finally { this.#releaseLock(lock); }
     }
@@ -611,19 +654,32 @@ export class AuditLog {
   _trySuffixAdopt(curSize) {
     try {
       const base = this.fileSize ?? 0;
-      if (!this.path || base <= 0 || curSize <= base || this.corrupt) return null;
+      if (!this.path || base <= 0 || curSize <= base || this.corrupt || !this._fileHasher) return null;
+      if (curSize > 268_435_456 || curSize - base > 16_777_216) return null; // round44: unbounded suffix alloc DoS; full reload enforces cap
       const fd = openRegularSync(this.path, fsConstants.O_RDONLY);
-      let text;
-      try { const b = Buffer.alloc(curSize - base);
-        let off = 0; while (off < b.length) { const n = readSync(fd, b, off, b.length - off, base + off); if (n <= 0) break; off += n; }
-        if (off !== b.length) return null;
-        text = b.toString("utf8");
+      let text, suffixBuf;
+      try {
+        // Round-44 (r38B4): suffix-only verification adopted a chain
+        // whose PREFIX was same-size tampered (allow->deny!) while
+        // another writer appended. Prove prefix bytes are exactly
+        // the bytes we loaded/wrote before trusting the suffix.
+        const prefixHasher = createHash("sha256");
+        for (let off = 0; off < base;) {
+          const b = Buffer.alloc(Math.min(1_048_576, base - off));
+          const n = readSync(fd, b, 0, b.length, off);
+          if (n <= 0) return null;
+          prefixHasher.update(b.subarray(0, n)); off += n;
+        }
+        if (!digestEqual(prefixHasher.digest("hex"), this._fileHasher.copy().digest("hex"))) return null;
+        suffixBuf = Buffer.alloc(curSize - base);
+        let off = 0; while (off < suffixBuf.length) { const n = readSync(fd, suffixBuf, off, suffixBuf.length - off, base + off); if (n <= 0) break; off += n; }
+        if (off !== suffixBuf.length) return null;
+        text = suffixBuf.toString("utf8");
       } finally { closeSync(fd); }
-      if (!text.startsWith("\n") && base > 0) {
-        // Our fileSize may sit mid-line only if external writer
-        // appended without newline after our last entry — suffix
-        // then starts with the new entry directly; parse handles it.
-      }
+      // Blank lines in the suffix would become corrupt middle blanks;
+      // a leading newline after a newline-terminated prefix likewise.
+      // Anything but clean entry lines -> full reload decides.
+      if (!/^[^\n]+\n([^\n]+\n)*$/.test(text) && !/^[^\n]+$/.test(text)) return null;
       const lines = text.split("\n").filter((l) => l.trim());
       if (!lines.length) return null;
       const added = [];
@@ -631,6 +687,14 @@ export class AuditLog {
       for (let i = 0; i < lines.length; i++) {
         const e = parseActionJson(lines[i].replace(/^\uFEFF/, ""));
         if (!e || e.seq !== this.entries.length + i || e.prev !== prev) return null;
+        const ALLOWED = new Set(["seq","ts","agentDid","action","actionDigest","decision","reasons","approver","prev","hash","mac"]);
+        if (Object.keys(e).some((k) => !ALLOWED.has(k))) return null;
+        if (typeof e.ts !== "string" || Number.isNaN(Date.parse(e.ts)) || typeof e.agentDid !== "string"
+          || !e.action || typeof e.action !== "object" || Array.isArray(e.action) || !DECISIONS.has(e.decision)
+          || !Array.isArray(e.reasons) || e.reasons.some((r) => typeof r !== "string")
+          || !/^[0-9a-f]{64}$/.test(e.actionDigest ?? "") || !/^[0-9a-f]{64}$/.test(e.prev ?? "")
+          || !/^[0-9a-f]{64}$/.test(e.hash ?? "")
+          || !(e.approver === null || typeof e.approver === "string")) return null;
         const { hash: h, mac, ...rest } = e;
         if (!digestEqual(hash(canonical(rest)), h)) return null;
         if (mac !== undefined || this.hmacKey) {
@@ -638,7 +702,8 @@ export class AuditLog {
         }
         added.push(e); prev = h;
       }
-      return { entries: [...this.entries, ...added], lastHash: prev, fileSize: curSize, corrupt: null };
+      const h = this._fileHasher.copy(); h.update(suffixBuf);
+      return { entries: [...this.entries, ...added], lastHash: prev, fileSize: curSize, corrupt: null, _fileHasher: h };
     } catch { return null; }
   }
   verify(expectedHead = null) {
@@ -652,7 +717,7 @@ export class AuditLog {
           || (this.entries.length > 0 && fresh.entries[this.entries.length - 1]?.hash !== this.lastHash))
         return { ok: false, why: "on-disk chain diverged from loaded chain (truncated/rewritten since load, fail-closed)" };
       if (fresh.entries.length > this.entries.length) { // external append: adopt disk truth
-        this.entries = fresh.entries; this.lastHash = fresh.lastHash; this.fileSize = fresh.fileSize; this._stale = false;
+        this.entries = fresh.entries; this.lastHash = fresh.lastHash; this.fileSize = fresh.fileSize; this._fileHasher = fresh._fileHasher?.copy() ?? null; this._stale = false;
       }
       // Round-43: fresh ctor already verified the disk chain; a second
       // _verifyMemory pass doubled verify cost.
@@ -814,6 +879,8 @@ export function fileAnchorSink(path) {
           || (cp.exportedAt !== undefined && (typeof cp.exportedAt !== "string" || cp.exportedAt.length > 64 || Number.isNaN(Date.parse(cp.exportedAt))))
           || (cp.keyed !== undefined && typeof cp.keyed !== "boolean"))
         throw new TypeError("anchor checkpoint malformed (refusing to write)");
+      const lock = acquireAnchorLock(path + ".lock"); // round44: concurrent put truncated peers' anchors
+      try {
       if (existsSync(path)) {
         const lst = lstatSync(path);
         if (lst.isSymbolicLink() || !lst.isFile())
@@ -833,7 +900,18 @@ export function fileAnchorSink(path) {
             try { ftruncateSync(fdT, cutB); fsyncSync(fdT); } finally { closeSync(fdT); } }
           else anchorPrefix = "\n"; // round43: complete tail w/o newline must not be concatenated
         } } catch (e) { if (!existsSync(path)) {} else throw e; }
+      // Round-44: anchors are monotonic. Replaying an old checkpoint
+      // (or rolling back) must not mask tail truncation.
+      if (existsSync(path)) {
+        const existing = readAnchors(path);
+        const max = existing.reduce((a, x) => Math.max(a, x.entries), -1);
+        if (cp.entries < max) throw new Error("anchor checkpoint rollback refused (entries below existing anchor, fail-closed)");
+        const same = existing.find((x) => x.entries === cp.entries);
+        if (same && same.head !== cp.head) throw new Error("anchor checkpoint fork refused (same entries, different head, fail-closed)");
+      }
+      const anchorExisted = existsSync(path);
       const fd = openRegularSync(path, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND, 0o600);
+      if (!anchorExisted) fsyncDirSync(path);
       try {
         try { fchmodSync(fd, 0o600); } catch {}
         const buf = Buffer.from(anchorPrefix + JSON.stringify(cp) + "\n");
@@ -841,6 +919,7 @@ export function fileAnchorSink(path) {
         while (off < buf.length) { const n = writeSync(fd, buf, off, buf.length - off); if (n <= 0) throw new Error("anchor write made no progress (fail-closed)"); off += n; }
         fsyncSync(fd); // durability failure must surface, never report a saved checkpoint that is not
       } finally { closeSync(fd); }
+      } finally { releaseAnchorLock(lock); }
     },
   };
 }
@@ -854,7 +933,12 @@ export function readAnchors(path) {
     throw new Error("anchor path is not a regular file within load cap (fail-closed: refusing symlink/device/FIFO)");
   // Strict: silently dropping a corrupt/truncated anchor line would
   // hide exactly the tail-loss anchoring exists to detect.
-  return readRegularSync(path).replace(/^\uFEFF/, "").split("\n").filter((l) => l.trim())
+  const rawLines = readRegularSync(path).replace(/^\uFEFF/, "").split("\n");
+  if (rawLines.length && rawLines[rawLines.length - 1] === "") rawLines.pop();
+  const lastNonBlank = rawLines.reduce((a, l, i) => l.trim() ? i : a, -1);
+  if (rawLines.some((l, i) => i < lastNonBlank && !l.trim()))
+    throw new Error("anchor file has a blank line between anchors (deleted anchor? fail-closed)");
+  const anchors = rawLines.filter((l) => l.trim())
     .map((l, i) => {
       let x; try { x = parseActionJson(l); } catch { throw new Error(`anchor file corrupt at line ${i + 1} (fail-closed)`); }
       if (!x || !/^[0-9a-f]{64}$/.test(x.head || "") || !Number.isSafeInteger(x.entries) || x.entries < 0)
@@ -862,4 +946,11 @@ export function readAnchors(path) {
       const clean = {}; for (const k of ["head","entries","headMac","exportedAt","keyed"]) if (k in x) clean[k] = x[k];
       return clean;
     });
+  for (let i = 1; i < anchors.length; i++) {
+    if (anchors[i].entries < anchors[i - 1].entries)
+      throw new Error("anchor file is non-monotonic (replayed/rolled-back anchor, fail-closed)");
+    if (anchors[i].entries === anchors[i - 1].entries && anchors[i].head !== anchors[i - 1].head)
+      throw new Error("anchor file forks at same entries (fail-closed)");
+  }
+  return anchors;
 }

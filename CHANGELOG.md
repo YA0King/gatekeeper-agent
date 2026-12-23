@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — round 44 (r38B4 Codespace failure + hunters A/B)
+- Audit suffix adopt (round43) verified only added entries: a same-size prefix tamper (allow->deny!) plus another writer's append was adopted and appended over (r38B4). Suffix adopt now proves prefix bytes hash to the exact bytes loaded/written, rejects blank-line/extra-field suffixes, and caps suffix size (unbounded alloc DoS).
+- Anchors are monotonic: fileAnchorSink refuses rollback/fork checkpoints under a lockfile; readAnchors refuses non-monotonic replay, same-entries forks, and blank lines between anchors. Parent directory fsynced on audit/anchor creation.
+- Allowlist cache no longer bypasses the revocation version floor; merge subsets derived from serialized snapshots are floor-bound so revocation kills them.
+- Amount carried in key (amount1000000, price_1000000_usd) and denomination scale (amountInMillions/Thousands) counted. Prose PII (passport number, street address + DOB, MRN/diagnosis, spaced email, WeChat/QQ) holds and redacts.
+- Tests 546 -> 554 (test/dig-round44-20261223.test.js, 8 tests).
+
 ## Unreleased — round 43 hunters A/B/C
 - Revocation lineage: publish() bumps the issuing-store generation; superseded snapshots, merge-derived subsets, and pre-built gates no longer authorize. Serialized HMAC snapshots below the highest version seen under the same key in-process are refused as replays (versions monotonic per key).
 - Brand binding completed: merge unchanged-snapshot and createGate preservePolicySnapshot bind version+digest+hosts (getter flip to another issued snapshot refused); merge subsets no longer mint a fresh MAC (serialized subsets fail closed); AllowlistStore opts.key read once, blank/short env key is a config error; policy cache validation counts non-enumerable keys.

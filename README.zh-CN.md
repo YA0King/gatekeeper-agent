@@ -1,6 +1,6 @@
 # Gatekeeper — AI agent 的权限守门员与审计日志
 
-![tests: 546 passing](https://img.shields.io/badge/tests-546%20passing-brightgreen)
+![tests: 554 passing](https://img.shields.io/badge/tests-554%20passing-brightgreen)
 ![license: MIT](https://img.shields.io/badge/license-MIT-blue)
 ![node: >=18](https://img.shields.io/badge/node-%3E%3D18-brightgreen)
 
@@ -140,7 +140,7 @@ Node 库/CLI）。
 
 ```bash
 npm install
-npm test                 # 546 个测试：默认拒绝、红队绕过构造、脱敏语料、链/HMAC/锚点攻击、
+npm test                 # 554 个测试：默认拒绝、红队绕过构造、脱敏语料、链/HMAC/锚点攻击、
                          # 审批绑定+两阶段+时钟偏差、策略合并+影子模式、
                          # BIP39 助记词检测（英文+中文）、速率上限、CLI stdin/JSON/退出码、
                          # 种子属性测试（2000 个随机动作）与混沌输入
