@@ -69,7 +69,9 @@ test("r37A1: ancestor/regional layers do not approve across tenant parents; 30 t
   // Exact tenant host still approves; ordinary parent approval intact.
   allow({ type: "fetch", url: "https://tenant1.circle.so/x" },
     { ...DEFAULT_POLICY, allowedHosts: ["tenant1.circle.so"] });
-  allow({ type: "fetch", url: "https://sub.example.com/x" });
+  hold({ type: "fetch", url: "https://sub.example.com/x" }); // round41 exact-by-default
+  allow({ type: "fetch", url: "https://sub.example.com/x" },
+    { ...DEFAULT_POLICY, allowedHosts: ["*.example.com"] });
 });
 
 test("r37A2: amount keys 31, quantity multipliers 25, bare numeric arrays 14", () => {
@@ -188,7 +190,7 @@ test("r37B2: ApprovalStore DID cap, approver sliced first, audit agentDid sliced
   assert.throws(() => st.request({ type: "fetch" }, "did:x" + "A".repeat(100000)), TypeError);
   const id = st.request({ type: "fetch" }, "did:agent1");
   const t0 = Date.now();
-  assert.equal(st.approve(id, "human" + " ".repeat(2000000)).ok, true);
+  assert.equal(st.approve(id, "human" + " ".repeat(2000000)).ok, false); // round41: oversize approver refused, not sliced
   assert.ok(Date.now() - t0 < 2000, "huge approver " + (Date.now() - t0) + "ms");
   const id2 = st.request({ type: "fetch" }, "did:agent2");
   assert.equal(st.approve(id2, "did:agent2" + " ".repeat(100000)).ok, false);

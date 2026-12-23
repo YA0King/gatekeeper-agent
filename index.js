@@ -6,7 +6,7 @@
 // join FP, plain/b64 long-anchor Vigenere (unconstrained-residue
 // branching), glpat Caesar, 5s scan budget fail-closed, approval
 // quota {ok:false}, bindIdentity/OTP timeout.
-export { evaluate, evaluateShadow, redact, scanPayload, snapshotAction, snapshotDigest, isSensitiveKey, isPrivateHost, normalizeHost, normalizeType, mergePolicies, DEFAULT_POLICY, MAX_DEPTH, DEPTH_EXCEEDED, SNAPSHOT_ERROR, AllowlistStore, checkResolvedAddresses, evaluateRedirectHop, parseActionJson, containsMnemonic, spendAmountOf, withScanDeadline, SCAN_BUDGET_MS, MAX_SNAPSHOT_STRING } from "./src/policy.js";
+export { evaluate, evaluateShadow, redact, scanPayload, snapshotAction, snapshotDigest, isSensitiveKey, isPrivateHost, normalizeHost, normalizeType, mergePolicies, DEFAULT_POLICY, MAX_DEPTH, DEPTH_EXCEEDED, SNAPSHOT_ERROR, AllowlistStore, normalizeAllowlistEntry, isMalformedAllowlistEntry, isDeniedAction, checkResolvedAddresses, evaluateRedirectHop, parseActionJson, containsMnemonic, spendAmountOf, withScanDeadline, SCAN_BUDGET_MS, MAX_SNAPSHOT_STRING } from "./src/policy.js";
 export { AuditLog, actionDigest, canonical, digestEqual, fileAnchorSink, readAnchors } from "./src/audit.js";
 export { ApprovalStore } from "./src/approval.js";
 export { gate, createGate } from "./src/gatekeeper.js";

@@ -34,7 +34,7 @@ test("redteam: nested targets cannot smuggle SSRF/exfil past top-level host", ()
   held({ type: "fetch", host: "fe80::1" });
   assert.equal(isPrivateHost("8.8.8.8"), false);
   assert.equal(evaluate({ type: "fetch", host: "EXAMPLE.com." }, P).decision, "allow", "trailing dot/case normalized");
-  assert.equal(evaluate({ type: "fetch", url: "https://sub.example.com/x" }, P).decision, "allow");
+  assert.equal(evaluate({ type: "fetch", url: "https://sub.example.com/x" }, P).decision, "require_approval"); // round41 exact-by-default
 });
 
 test("redteam: nested spend, type tricks, data-class case", () => {

@@ -145,9 +145,17 @@ export class AuditLog {
       const loadCap = 268_435_456; // maxFileBytes is the APPEND/rotate cap; read-only verify must still load an over-cap chain
       if (st.size > loadCap) throw new Error("audit file exceeds load cap — rotate/anchor before loading (fail-closed)");
       const raw = readRegularSync(path, loadCap).replace(/^\uFEFF/, "");
-      const lines = raw.split("\n").filter((l) => l.trim());
+      const rawLines = raw.split("\n");
+      if (raw.endsWith("\n")) rawLines.pop(); // the trailing delimiter, not a blank record
+      // Blank lines BETWEEN entries are tamper; trailing blank/CRLF
+      // padding is tolerated (hunt2 contract).
+      const lastEntryAt = rawLines.reduce((acc, l, i) => l.trim() ? i : acc, -1);
+      const blankAt = rawLines.findIndex((l, i) => i < lastEntryAt && !l.trim());
+      const lines = rawLines.filter((l) => l.trim());
       if (st.size > 0 && !lines.length) // BOM-only too: verify-ok but append-bricked otherwise
         this.corrupt = { line: 0, why: "whitespace-only audit file (not a valid empty chain)", incompleteTail: true };
+      else if (blankAt >= 0) // round40: inserted blank lines are undetected tampering if filtered
+        this.corrupt = { line: blankAt, why: `blank line at line ${blankAt + 1} (malformed audit file, fail-closed)` };
       this.fileSize = statSync(path).size;
       // Record EVERY unparseable line: a garbage line in the middle plus
       // a partial tail must not collapse into "incomplete tail" — the
@@ -163,7 +171,7 @@ export class AuditLog {
         catch { badLines.push(i); }
       });
       this._badLines = badLines;
-      if (badLines.length) {
+      if (badLines.length && !this.corrupt) {
         const onlyTail = badLines.length === 1 && badLines[0] === lines.length - 1 && !raw.endsWith("\n");
         this.corrupt = { line: badLines[0],
           why: onlyTail ? "unparseable entry" : `unparseable entry at line ${badLines[0] + 1} (${badLines.length} bad line${badLines.length > 1 ? "s" : ""})`,
@@ -173,7 +181,7 @@ export class AuditLog {
           incompleteTail: onlyTail };
       }
       if (!this.corrupt && this.entries.length) {
-        let v; try { v = this.verify(); } catch { v = { ok: false, at: 0, why: "verification error (deep/malformed entry)" }; }
+        let v; try { v = this._verifyMemory(); } catch { v = { ok: false, at: 0, why: "verification error (deep/malformed entry)" }; }
         if (!v.ok) this.corrupt = { line: v.at ?? 0, why: "chain verification failed on load: " + v.why };
         else this._cacheVerify(true);
       }
@@ -244,7 +252,7 @@ export class AuditLog {
       if (prefixLines.length !== this.entries.length)
         return { ok: false, why: "audit file prefix length differs from loaded chain — reload before recovering (fail-closed)" };
       for (let i = 0; i < prefixLines.length; i++) {
-        let e; try { e = parseActionJson(prefixLines[i]); }
+        let e; try { e = parseActionJson(prefixLines[i].replace(/^\uFEFF/, "")); } // BOM: ctor strips it, recover must too (round40)
         catch { return { ok: false, why: `audit file has another unparseable line (${i + 1}) besides the tail — refusing to recover (fail-closed)` }; }
         let same = false;
         try { same = canonical(e) === canonical(this.entries[i]); } catch { same = false; }
@@ -271,7 +279,7 @@ export class AuditLog {
   }
   verifyPrefix() { // verify complete entries ignoring corrupt tail marker
     const saved = this.corrupt; this.corrupt = null;
-    try { return this.verify(); } finally { this.corrupt = saved; }
+    try { return this._verifyMemory(); } finally { this.corrupt = saved; }
   }
   macFor(entry) {
     return createHmac("sha256", this.hmacKey)
@@ -362,6 +370,33 @@ export class AuditLog {
           : approver.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, "").slice(0, 200)) : null,
       prev: this.lastHash,
     };
+    // Round-40 cross-field shard: a secret split across action fields /
+    // reasons / approver survived per-field redaction and landed in the
+    // audit file reconstructable. Judge the joined leaves as a whole;
+    // on a hit, blank the stored payload (hash still binds the entry).
+    {
+      const leaves = [];
+      const walk = (v, d = 0) => { if (d > 32 || leaves.length > 4096) return;
+        if (typeof v === "string") leaves.push(v);
+        else if (Array.isArray(v)) v.forEach((x) => walk(x, d + 1));
+        else if (v && typeof v === "object") Object.values(v).forEach((x) => walk(x, d + 1)); };
+      walk(entry.action); walk(entry.reasons);
+      if (typeof entry.approver === "string" && entry.approver.length <= 64) leaves.push(entry.approver); // long approver already window-redacted; joining it FP-blanks identity (r33)
+      const joined = leaves.join("");
+      // Prefix-less windows: two+ mixed-case/digit alnum fragments
+      // totalling 32+ chars are a sharded secret body even when the
+      // known prefix (sk-proj- etc.) was never stored.
+      const frags = leaves.filter((x) => /^[A-Za-z0-9_-]{12,}$/.test(x)
+        && /[a-z]/.test(x) && /[A-Z]/.test(x) && /[0-9]/.test(x));
+      const sharded = frags.length >= 2
+        && frags.reduce((a, x) => a + x.length, 0) >= 32;
+      if (sharded || (joined.length >= 16 && scanPayload([joined]))) {
+        entry.action = { __gatekeeper_truncated: true, bytes: Buffer.byteLength(JSON.stringify(entry.action) ?? "", "utf8"),
+          type: typeof entry.action?.type === "string" ? entry.action.type.slice(0, 64) : "unknown" };
+        entry.reasons = entry.reasons.map(() => "[REDACTED]");
+        if (entry.approver) entry.approver = "[REDACTED]";
+      }
+    }
     entry.hash = hash(canonical(entry));
     if (this.hmacKey) entry.mac = this.macFor(entry);
     let diskVerified = false;
@@ -500,7 +535,25 @@ export class AuditLog {
   // truncation is undetectable by ANY hash chain — export checkpoints.
   // Keyed logs verify only with the key: a MAC'd entry checked without
   // (or with the wrong) key fails closed instead of silently downgrading.
+  // round40 (GPT-6 + Sol): verify() must check the backing FILE, not only
+  // stale in-memory entries — a same-size edit after load was invisible.
   verify(expectedHead = null) {
+    if (this.corrupt) return { ok: false, at: this.corrupt.line, why: this.corrupt.why };
+    if (this.path) {
+      let fresh;
+      try { fresh = new AuditLog(this.path, this.hmacKey ? { hmacKey: this.hmacKey, maxFileBytes: this.maxFileBytes ?? undefined } : { hmacKey: null, maxFileBytes: this.maxFileBytes ?? undefined }); }
+      catch { return { ok: false, why: "audit file unreadable/not a regular file (fail-closed)" }; }
+      if (fresh.corrupt) return { ok: false, at: fresh.corrupt.line, why: "on-disk chain corrupt: " + fresh.corrupt.why };
+      if (fresh.entries.length < this.entries.length
+          || (this.entries.length > 0 && fresh.entries[this.entries.length - 1]?.hash !== this.lastHash))
+        return { ok: false, why: "on-disk chain diverged from loaded chain (truncated/rewritten since load, fail-closed)" };
+      if (fresh.entries.length > this.entries.length) { // external append: adopt disk truth
+        this.entries = fresh.entries; this.lastHash = fresh.lastHash; this.fileSize = fresh.fileSize; this._stale = false;
+      }
+    }
+    return this._verifyMemory(expectedHead);
+  }
+  _verifyMemory(expectedHead = null) {
     if (this.corrupt) return { ok: false, at: this.corrupt.line, why: this.corrupt.why };
     let prev = GENESIS;
     for (let i = 0; i < this.entries.length; i++) {
@@ -559,8 +612,17 @@ export class AuditLog {
   // the anchored head must appear as a prefix of the current chain
   // (log may have grown since), and keyed checkpoints must carry a
   // valid headMac. Any shrink/rewrite across the anchor fails.
-  verifyAgainstAnchor(cp) {
-    if (!cp || typeof cp.head !== "string" || !/^[0-9a-f]{64}$/.test(cp.head) || !Number.isInteger(cp.entries) || cp.entries < 0
+  verifyAgainstAnchor(cpRaw) {
+    // Round-41: whitelist-snapshot once — flipping getters let the MAC
+    // verify entries=1 while the anchored conclusion read entries=2.
+    let cp; try {
+      if (!cpRaw || typeof cpRaw !== "object") return { ok: false, why: "malformed anchor checkpoint" };
+      if (Object.keys(cpRaw).some((k) => !["entries","head","keyed","exportedAt","headMac"].includes(k)))
+        return { ok: false, why: "malformed anchor checkpoint" };
+      cp = { entries: cpRaw.entries, head: cpRaw.head, keyed: cpRaw.keyed,
+        exportedAt: cpRaw.exportedAt, headMac: cpRaw.headMac };
+    } catch { return { ok: false, why: "malformed anchor checkpoint" }; }
+    if (typeof cp.head !== "string" || !/^[0-9a-f]{64}$/.test(cp.head) || !Number.isInteger(cp.entries) || cp.entries < 0
         || (cp.exportedAt !== undefined && Number.isNaN(Date.parse(cp.exportedAt)))
         || Object.keys(cp).some((k) => !["entries","head","keyed","exportedAt","headMac"].includes(k)))
       return { ok: false, why: "malformed anchor checkpoint" };
@@ -572,13 +634,14 @@ export class AuditLog {
       catch { return { ok: false, why: "anchor checkpoint not canonicalizable (fail-closed)" }; }
       if (!cp.headMac || !digestEqual(expect, cp.headMac)) return { ok: false, why: "anchor headMac invalid (forged anchor?)" };
     }
+    const v = this.verify(); // disk-aware first: reloads external appends, rejects tamper
+    if (!v.ok) return v;
     if (cp.entries > this.entries.length)
       return { ok: false, why: "log shorter than anchor — tail truncated since anchoring" };
     const prefixHead = cp.entries === 0 ? GENESIS : this.entries[cp.entries - 1]?.hash;
     if (!prefixHead || !digestEqual(prefixHead, cp.head))
       return { ok: false, why: "anchored head not a prefix of current chain — history rewritten" };
-    const v = this.verify();
-    return v.ok ? { ok: true, anchoredEntries: cp.entries, entries: this.entries.length, head: v.head } : v;
+    return { ok: true, anchoredEntries: cp.entries, entries: this.entries.length, head: v.head };
   }
   // analytics() must not re-verify the whole chain on every call (M1):
   // the chain is verified on load and append maintains the head, so a

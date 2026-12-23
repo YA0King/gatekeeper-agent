@@ -285,21 +285,23 @@ test("r28A8: amount strings, currency siblings and fragment amounts", () => {
 });
 
 test("r28A9: mergePolicies and AllowlistStore reject illegal hosts alike", () => {
-  for (const h of ["*.example.com", ".example.com", "127.0.0.1", "localhost", "com",
+  for (const h of [".example.com", "127.0.0.1", "localhost", "com",
     "example", "10.0.0.1", "192.168.1.1", "::1", "[::1]", "*.com", "example.*",
     "exam ple.com", "example..com", "-example.com", "example-.com", "_example.com",
     "example_com", "xn--invalid-.com", "github.io"]) {
     assert.throws(() => mergePolicies({ allowedHosts: [h] }), TypeError, h);
     assert.throws(() => new AllowlistStore([h]), TypeError, h);
   }
-  for (const h of ["example.com", "foo.github.io", "8.8.8.8",
+  for (const h of ["example.com", "*.example.com", "foo.github.io", "8.8.8.8",
     "2606:4700:4700::1111", "sub.example.co.uk", "example.co.uk"]) {
     assert.doesNotThrow(() => mergePolicies({ allowedHosts: [h] }), h);
     assert.doesNotThrow(() => new AllowlistStore([h]), h);
   }
   hold({ type: "fetch", url: "https://127.0.0.1/" },
     { ...DEFAULT_POLICY, allowedHosts: ["127.0.0.1"] });
-  hold({ type: "fetch", url: "https://api.example.com/" },
+  allow({ type: "fetch", url: "https://api.example.com/" },
+    { ...DEFAULT_POLICY, allowedHosts: ["*.example.com"] }); // round41 explicit subdomain grant
+  hold({ type: "fetch", url: "https://example.com/" },
     { ...DEFAULT_POLICY, allowedHosts: ["*.example.com"] });
 });
 

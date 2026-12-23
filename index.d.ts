@@ -4,7 +4,7 @@ export interface Verdict { decision: Decision; reasons: string[]; codes: string[
 export interface Policy {
   allowActions: string[]; denyActions?: string[]; approvalActions?: string[];
   maxAutoAmountUsd?: number; approvalDataClasses?: string[];
-  allowedHosts?: string[] | { version: number; hosts: readonly string[]; digest: string } | null;
+  allowedHosts?: string[] | { version: number; hosts: readonly string[]; digest: string; mac?: string } | null; // bare entry = exact host; "*.parent" = explicit subdomain grant (round41)
   maxPayloadBytes?: number; allowedFields?: string[]; redirectContract?: string;
 }
 // Partial policy for mergePolicies()/AllowlistStore.policy(): merging
@@ -22,6 +22,9 @@ export declare function snapshotDigest(value: unknown): string | null; // frozen
 export declare function isSensitiveKey(key: string, value?: unknown): boolean;
 export declare function isPrivateHost(host: string): boolean;
 export declare function normalizeHost(raw: unknown): string | null;
+export declare function normalizeAllowlistEntry(raw: unknown): string | null;
+export declare function isMalformedAllowlistEntry(raw: unknown, opts?: { allowServiceParent?: boolean; allowTenantParent?: boolean }): boolean;
+export declare function isDeniedAction(action: unknown, policy?: Policy): boolean;
 export declare function normalizeType(t: unknown): string;
 export declare function mergePolicies(...policies: PartialPolicy[]): Policy;
 export declare function parseActionJson(text: string): unknown;
@@ -34,9 +37,9 @@ export declare function withScanDeadline<T>(ms: number, fn: () => T): T;
 export declare const DEPTH_EXCEEDED: Readonly<{ __gatekeeper_depth_exceeded: true }>;
 export declare const SNAPSHOT_ERROR: Readonly<{ __gatekeeper_snapshot_error: true }>;
 export declare class AllowlistStore {
-  constructor(hosts?: string[], version?: number);
-  current(): Readonly<{ version: number; hosts: readonly string[]; digest: string }>;
-  publish(hosts: string[], opts?: { expectedVersion?: number }): Readonly<{ version: number; hosts: readonly string[]; digest: string }>;
+  constructor(hosts?: string[], version?: number, opts?: { key?: string });
+  current(): Readonly<{ version: number; hosts: readonly string[]; digest: string; mac?: string }>;
+  publish(hosts: string[], opts?: { expectedVersion?: number }): Readonly<{ version: number; hosts: readonly string[]; digest: string; mac?: string }>;
   policy(base?: PartialPolicy): Policy;
 }
 export declare class AuditLog {

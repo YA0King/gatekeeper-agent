@@ -57,7 +57,7 @@ test("r35A2: dotted bucket subdomain exact-only; approved bucket object URL allo
   const p2 = { ...DEFAULT_POLICY, allowedHosts: ["s3.amazonaws.com"] };
   hold({ type: "fetch", url: "https://s3.amazonaws.com/bucket/object.txt" }, p2); // round39: path-style bucket is a path tenant
   hold({ type: "fetch", url: "https://s3.amazonaws.com/bucket/backup.sql" }, p2);
-  allow({ type: "fetch", url: "https://api.example.com/x" }); // ordinary subdomain approval unchanged
+  hold({ type: "fetch", url: "https://api.example.com/x" }); // round40: bare entry exact-only, subdomain needs "*.example.com"
 });
 
 test("r35A3: merge tenant-parent intersection relaxes to exact tenant; malformed allowedHosts throws", () => {

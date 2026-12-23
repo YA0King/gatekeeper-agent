@@ -90,7 +90,7 @@ async function withTimeout(promise, timeoutMs, label) {
   try {
     return await Promise.race([
       promise,
-      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label + " timed out after " + timeoutMs + "ms")), timeoutMs); timer.unref?.(); }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(label + " timed out after " + timeoutMs + "ms")), timeoutMs); }),
     ]);
   } finally { clearTimeout(timer); promise.catch(() => {}); } // late rejection must not crash the CLI
 }

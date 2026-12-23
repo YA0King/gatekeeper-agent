@@ -7,7 +7,7 @@
 // Red-team round (v0.3 hardening): actions are snapshotted before any
 // decision (getter flip-flop cannot change the action mid-check), and
 import { domainToASCII, domainToUnicode } from "node:url";
-import { createHash } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { gunzipSync, inflateSync, inflateRawSync, brotliDecompressSync } from "node:zlib";
 import * as zlibNs from "node:zlib";
@@ -855,7 +855,12 @@ export function snapshotAction(value, depth = 0, seen = new WeakMap(), budget = 
   if (typeof value === "string" && value.length > MAX_SNAPSHOT_STRING) return oversizedStringMarker(value);
   if (value === null || typeof value !== "object") return value;
   if (seen.has(value)) return seen.get(value); // DAG shared ref: already validated+copied; enumerating its keys again is the quadratic blowup
-  if (value instanceof Date) return (Object.getOwnPropertyNames(value).length || Object.getOwnPropertySymbols(value).length || Number.isNaN(value.getTime())) ? SNAPSHOT_ERROR : new Date(value.getTime());
+  // round40: a cloned Date stays mutable via setTime (freeze cannot stop
+  // it, Date.prototype.setTime.call bypasses own props) — an approved
+  // action could be altered after reserve. Snapshot Dates to their ISO
+  // string (immutable, same form jsonNormalize/audit already used);
+  // invalid Dates / Dates with own props fail closed.
+  if (value instanceof Date) return (Object.getOwnPropertyNames(value).length || Object.getOwnPropertySymbols(value).length || Number.isNaN(value.getTime())) ? SNAPSHOT_ERROR : value.toISOString();
   const proto = Object.getPrototypeOf(value);
   if (!Array.isArray(value) && proto !== Object.prototype && proto !== null) return SNAPSHOT_ERROR;
   if (Object.getOwnPropertySymbols(value).length) return SNAPSHOT_ERROR;
@@ -1059,6 +1064,60 @@ function redactWithinBudget(value, depth, seen) {
       };
       out = scrubNums(out);
     }
+  }
+  // Round-41 split-secret tail residue: when the head shard alone is
+  // secret-shaped it redacts, but the tail shard (token-shaped, not
+  // secret alone) survived — partial credential disclosure the exit
+  // scan cannot see. Scrub token/digit-group leaves adjacent (DFS
+  // order) to a redacted leaf; prose neighbours are preserved.
+  if (out && typeof out === "object" && depth === 0) {
+    try {
+      const leaves = []; // [origString, outPath, key]
+      const collect = (v, o, path, key, d) => {
+        if (leaves.length > 4096 || d > 12) return;
+        if (typeof v === "string" && typeof o === "string") { leaves.push([v, path, key, o]); return; }
+        if (!v || typeof v !== "object" || v instanceof Date || !o || typeof o !== "object") return;
+        const vv = Object.values(v), oo = Object.values(o), kk = Object.keys(v);
+        for (let i = 0; i < Math.min(vv.length, oo.length); i++)
+          collect(vv[i], oo[i], [...path, i], Array.isArray(v) ? key : kk[i], d + 1);
+      };
+      collect(value, out, [], "", 0);
+      const HASH_KEYS = ["hash","prevHash","actionDigest","snapshotDigest","head","headMac","digest","checksum"];
+      const mark = new Set();
+      // Consecutive token-shaped leaves whose JOIN is secret-shaped
+      // are one split secret: scrub every shard, not just the head
+      // the exit scrub happens to flag. Prose leaves never join.
+      const tokenLeaf = (s) => /^[A-Za-z0-9_+/=-]{8,}$/.test(s.trim())
+        || /^\d[\d -]*\d$/.test(s.trim());
+      if (leaves.length <= 256)
+        for (let i = 0; i + 1 < leaves.length; i++) {
+          const a = leaves[i], b = leaves[i + 1];
+          if (HASH_KEYS.includes(a[2]) || HASH_KEYS.includes(b[2])) continue;
+          if (!tokenLeaf(a[0]) || !tokenLeaf(b[0])) continue;
+          const joined = a[0].trim() + b[0].trim();
+          // Perf gate: benign crowded token fields must not pay a
+          // full join scan per adjacent pair. A split secret whose
+          // head is secret-shaped (the B3 leak) or whose join carries
+          // a known anchor / Luhn card still gets the full scan;
+          // neither-half-shaped splits are caught by exit scrub.
+          const digitJoin = /^\d+$/.test(joined) && joined.length >= 13 && joined.length <= 19 && luhnOk(joined);
+          if (joined.length >= 16 && (digitJoin || scanString(a[0].trim()) || scanString(b[0].trim())
+              || /^(sk-|sk_|AKIA|ASIA|ghp_|github_pat_|xox[baprs]-|eyJ|AIza|glpat-|npm_|pypi-|hf_|-----)/.test(joined))
+              && (scanString(joined) || scanPayload(joined))) {
+            mark.add(i); mark.add(i + 1);
+          }
+        }
+      if (mark.size) {
+        const paths = new Set([...mark].map((j) => leaves[j][1].join(".")));
+        const scrubAdj = (o, path, d) => {
+          if (typeof o === "string") return paths.has(path.join(".")) ? "[REDACTED]" : o;
+          if (d > 12 || !o || typeof o !== "object" || o instanceof Date) return o;
+          if (Array.isArray(o)) return o.map((x, i) => scrubAdj(x, [...path, i], d + 1));
+          return Object.fromEntries(Object.entries(o).map(([k, x], i) => [k, scrubAdj(x, [...path, i], d + 1)]));
+        };
+        out = scrubAdj(out, [], 0);
+      }
+    } catch { /* exit scan below still guards */ }
   }
   if (out === null || out === undefined || typeof out === "number" || typeof out === "boolean") return out;
   // Exit-boundary invariant: if the detector still sees a secret in the
@@ -1679,6 +1738,18 @@ function scanPayloadSnap(snap) {
       if (kinds.num || kinds.bool) return true; }
     if (valueStrings.length <= 8) xorComboBudget = 65536; // single/few-field short XOR carriers need deep combo search; crowded benign fields keep the tight budget
     if (sensitiveKey || marker) return true;
+    // Round-41: card split across fields WITH separators inside each
+    // shard (["4242 4242","4242 4242"]) — shard joins excluded
+    // whitespace strings, so the reassembled card was never scanned.
+    // Digit-group shards strip separators and re-join; Luhn in
+    // scanString gates, decimal prices never reach joinStrings.
+    { const digitShards = joinStrings.filter((x) => /^\d[\d -]*\d$/.test(x.trim())
+        && x.replace(/\D/g, "").length >= 4);
+      if (digitShards.length >= 2) {
+        const digits = digitShards.map((x) => x.replace(/\D/g, ""));
+        if (scanString(digits.join("")) || scanString([...digits].reverse().join("")))
+          return true;
+      } }
     const joined = strings.join("\n");
     // With <=1 value string, valueStrings.join("") is a substring of
     // joined (newline-boundary preserved) — scanning it again is pure
@@ -4540,7 +4611,7 @@ const TRUST_CLAIM_KEYS = new Set(["approved","humanapproved","preapproved","appr
 // (gate reads last, executor may read first). Reject, never guess.
 export function parseActionJson(text) {
   if (typeof text !== "string") throw new TypeError("action JSON must be a string");
-  const stack = []; let i = 0;
+  const stack = []; let i = 0, totalKeys = 0;
   const readString = () => { // assumes text[i] === '"'; returns decoded-ish key
     let out = ""; i++;
     while (i < text.length && text[i] !== '"') {
@@ -4564,10 +4635,11 @@ export function parseActionJson(text) {
       const top = stack[stack.length - 1];
       if (text[j] === ":" && top?.kind === "object") {
         if (top.keys.has(str)) throw new SyntaxError('duplicate JSON key (parser-differential guard)');
+        if (++totalKeys > 100_000) throw new SyntaxError('too many JSON keys (parser DoS guard)');
         top.keys.add(str);
       }
-    } else if (c === "{") { stack.push({ kind: "object", keys: new Set() }); i++; }
-    else if (c === "[") { stack.push({ kind: "array" }); i++; }
+    } else if (c === "{") { if (stack.length >= 256) throw new SyntaxError('JSON nesting too deep (parser DoS guard)'); stack.push({ kind: "object", keys: new Set() }); i++; }
+    else if (c === "[") { if (stack.length >= 256) throw new SyntaxError('JSON nesting too deep (parser DoS guard)'); stack.push({ kind: "array" }); i++; }
     else if (c === "}" || c === "]") { stack.pop(); i++; }
     else i++;
   }
@@ -4596,6 +4668,7 @@ export function mergePolicies(...policies) {
   // string deny list into an allow).
   for (const p of policies) if (!p || typeof p !== "object" || Array.isArray(p)) throw new TypeError("mergePolicies: each policy must be an object (config fail-closed)");
   const snaps = policies.map((p) => snapshotAction(p, 0, new WeakMap(), { n: 0, limit: 200_000 }));
+  const origBySnap = new Map(snaps.map((snap, i) => [snap, policies[i]]));
   // Round-39 fragment semantics: an empty {} partner is the DEFAULT
   // constraint, not unconstrained — merge({maxAutoAmountUsd:1000},{})
   // must not keep the loosened cap (maxPayload/redirect already
@@ -4669,23 +4742,44 @@ export function mergePolicies(...policies) {
     // A parent surviving the intersection still throws below.
     if (raw.some((h) => isMalformedAllowlistEntry(h, { allowTenantParent: true })))
       throw new TypeError("mergePolicies: allowedHosts entry carries path/query/fragment/port (config fail-closed: entries are bare hosts)");
-    const norm = [...new Set(raw.map(normalizeHost))].sort();
-    if (snap && Object.keys(snap).some((k) => !["version","hosts","digest"].includes(k))) return [];
-    if (snap) { // forged snapshot must not be laundered into a plain list by merging
+    const norm = [...new Set(raw.map(normalizeAllowlistEntry))].sort();
+    if (snap && Object.keys(snap).some((k) => !["version","hosts","digest","mac"].includes(k))) return [];
+    if (snap) { // forged snapshot must not be laundered into a plain list by merging (round40: authenticity, not unkeyed digest)
       const expect = createHash("sha256").update(JSON.stringify({ version: snap.version, hosts: norm })).digest("hex");
-      if (!Number.isSafeInteger(snap.version) || snap.version < 0 || snap.digest !== expect) return [];
+      if (!Number.isSafeInteger(snap.version) || snap.version < 0 || snap.digest !== expect
+        || !snapshotAuthentic(snap, norm, origBySnap.get(p)?.allowedHosts)) return [];
     }
     return norm.filter(Boolean);
   });
   const mergedHosts = (() => {
+    // Round-40: an explicit empty {} partner is the DEFAULT constraint
+    // on hosts too (DEFAULT allowedHosts:null = no host approved).
+    if (policies.length > 1 && policies.some((p) => Object.keys(p).length === 0)) return [];
     if (!hosts.length) return [];
+    const baseOf = (e) => e.startsWith("*.") ? e.slice(2) : e;
+    const isSub = (host, parent) => host !== parent && host.endsWith("." + parent);
+    const intersectEntry = (h, g) => {
+      if (h === g) return h;
+      const hw = h.startsWith("*."), gw = g.startsWith("*.");
+      if (hw && gw) {
+        if (isSub(baseOf(h), baseOf(g))) return h;
+        if (isSub(baseOf(g), baseOf(h))) return g;
+        return null;
+      }
+      if (hw) return isSub(g, baseOf(h)) ? g : null;
+      if (gw) return isSub(h, baseOf(g)) ? h : null;
+      // Legacy narrowing: bare parent intersected with a descendant
+      // exact/wildcard entry keeps only the descendant (never widens).
+      if (isSub(g, h)) return g;
+      if (isSub(h, g)) return h;
+      return null;
+    };
     let acc = [...hosts[0]];
     for (const set of hosts.slice(1)) {
       const next = [];
       for (const h of acc) for (const g of set) {
-        if (h === g) next.push(h);
-        else if (h.endsWith("." + g)) next.push(h);
-        else if (g.endsWith("." + h)) next.push(g);
+        const r = intersectEntry(h, g);
+        if (r) next.push(r);
       }
       acc = [...new Set(next)];
     }
@@ -4695,7 +4789,8 @@ export function mergePolicies(...policies) {
   // every tenant subdomain: refuse (round32). A parent intersected
   // away by another policy approves nothing and does not throw
   // (round29 merge example.com + s3.amazonaws.com -> no hosts).
-  if (mergedHosts.some((h) => SERVICE_TENANT_PARENTS.has(h) || isPublicSuffix(h)))
+  if (mergedHosts.some((h) => { const b = h.startsWith("*.") ? h.slice(2) : h;
+      return SERVICE_TENANT_PARENTS.has(b) || isPublicSuffix(b); }))
     throw new TypeError("mergePolicies: allowedHosts entry is a tenant parent domain (config fail-closed: approve the exact tenant host)");
   return Object.freeze({
     allowActions: Object.freeze(allow),
@@ -4714,11 +4809,15 @@ export function mergePolicies(...policies) {
       // signed v5). Only an unchanged single snapshot keeps its seal.
       const unchangedSnap = hostSnaps.length === 1 && versions[0] != null
         && Array.isArray(hostSnaps[0].allowedHosts.hosts)
-        && [...hostSnaps[0].allowedHosts.hosts].map(normalizeHost).sort().join("\n") === [...mergedHosts].sort().join("\n");
+        && [...hostSnaps[0].allowedHosts.hosts].map(normalizeAllowlistEntry).sort().join("\n") === [...mergedHosts].sort().join("\n");
       if (unchangedSnap && Number.isSafeInteger(versions[0]) && versions[0] >= 0) {
+        const orig = origBySnap.get(hostSnaps[0])?.allowedHosts;
+        if (orig && _issuedSnapshots.has(orig)) return orig; // keep the brand
         const hostsSorted = [...mergedHosts].sort();
-        return Object.freeze({ version: versions[0], hosts: Object.freeze(hostsSorted),
-          digest: createHash("sha256").update(JSON.stringify({ version: versions[0], hosts: hostsSorted })).digest("hex") });
+        const out = { version: versions[0], hosts: Object.freeze(hostsSorted),
+          digest: createHash("sha256").update(JSON.stringify({ version: versions[0], hosts: hostsSorted })).digest("hex") };
+        if (typeof hostSnaps[0].allowedHosts.mac === "string") out.mac = hostSnaps[0].allowedHosts.mac;
+        return Object.freeze(out);
       }
       return Object.freeze(mergedHosts);
     })(),
@@ -4873,7 +4972,17 @@ const AMOUNT_NOUN_KEYS = new Set(["revenue", "income", "expense", "expenses", "e
   "honorarium", "retainer", "brokerage", "bail", "bond", "admission", "bursary", "wager", "ante", "buyin", "prize", "jackpot", "cashback", "stake",
   // Round-39 amount nouns: coinsurance / out-of-pocket are patient
   // spend, counted like copay/deductible.
-  "coinsurance", "outofpocket"]);
+  "coinsurance", "outofpocket",
+  // Round-40 amount nouns (hunter B: arrears/debts/obligations,
+  // payroll withholding/deduction/severance/per-diem, credit draw/
+  // overdraft, capture/refund plurals, receivables/payables).
+  "arrears","debts","obligations","takehome","withholding","withholdings",
+  "deduction","deductions","severance","shiftdifferential","perdiem",
+  "cashadvance","creditadvance","draw","drawdown","drawdowns","overdraft",
+  "capture","captures","refunds","redemption","receivables","payables",
+  "accruedaccrual",
+  // Round-41 amount nouns: notional/exposure/position/order size.
+  "notional","exposure","grossexposure","netexposure","positionsize","ordersize","tradesize"]);
 const isAmountKeyInner = (k, forSpend = false) => { const n = aliasedNormKey(k);
   if (/^(tax|fee|vat|gst|surcharge|discount|servicecharge|tip|duty|levy|salestax|servicefee|processingfee|platformfee|commission|interest|markup|margin|additional|extra|addon)(rate|percent|percentage|pct)$/.test(n)) return false; // percentage add-on, counted via base in collectNested
   if (AMOUNT_NOUN_KEYS.has(n.replace(/\d+$/, ""))) return true; // exact noun (discount ends in "count" but is money)
@@ -4894,6 +5003,12 @@ const isAmountKeyInner = (k, forSpend = false) => { const n = aliasedNormKey(k);
   // faceValue/marketValue/assetValue, netPayable/taxPayable/
   // interestPayable are money compounds (bare value stays a filter
   // via NON_AMOUNT_RE below; orderValue etc already counted).
+  if (/^[a-z]+allowance$/.test(n)) return true; // travel/housing/mealAllowance (round40)
+  // Structural per<X> unit price (round40): perPair/perLot/perBatch/
+  // perContainer... counted like perRoom/perSeat; perPage is pagination.
+  if (/^per[a-z]{3,}$/.test(n) && !n.endsWith("count") && !["perpage","person","persons",,"percent","percentage","percapita","period","periods","permission","permissions","performance","personal","permanent"].includes(n)) return true;
+  if (/^priceper[a-z]+$/.test(n)) return true; // pricePerAccount (round41)
+  if (/^(member|user|night|customer|client|patient|person|head|account|seat|guest|room|license|device|employee|student|passenger|ticket|item|unit)rate$/.test(n)) return true; // memberRate/userRate/nightRate (round41)
   if (/^[a-z]+(value|payable)$/.test(n) && n !== "value" && n !== "payable"
       && !/(seed|hash|index|sort|random|checksum|digest|rank|score|priority|history|example|filter|sample|mock|expected|cached|previous|reference)(value|payable)$/.test(n)) return true; // seedValue/hashValue/indexValue/sortValue are not money (round37 FP)
   // budget/priceBudget/maxBudget are caps/filters per-action (like
@@ -5001,9 +5116,9 @@ const isUnknownUnitKey = (n) => UNKNOWN_UNIT_KEYS.has(n) || currencyUnitOf(n) ==
 // 币种/huobi next to an amount declare its unit just like currency:.
 // "unit" only counts when its value is actually a currency (unit:"kg"
 // is a measurement, not money); the dedicated aliases count any value.
-const CURRENCY_SIBLING_KEYS = new Set(["currency","currencycode","curr","ccy","denomination","isocurrency","currencyunit","unit","currcode","ccycode","isocode","currencyiso","unitcode","currencyname","paymentcurrency","pricecurrency","billingcurrency","settlementcurrency","currencysymbol","symbol","denominatedin","currencytype","isocurrencycode","xcurrency"]);
+const CURRENCY_SIBLING_KEYS = new Set(["currency","currencycode","curr","ccy","denomination","isocurrency","currencyunit","unit","currcode","ccycode","isocode","currencyiso","unitcode","currencyname","paymentcurrency","pricecurrency","billingcurrency","settlementcurrency","currencysymbol","symbol","denominatedin","currencytype","isocurrencycode","xcurrency","asset","ticker","coin","assetcode","tickersymbol","coinsymbol"]);
 const isCurrencySiblingKey = (nk) => CURRENCY_SIBLING_KEYS.has(nk) || /(currency|ccy)$/.test(nk) || /^currency[a-z]*id$/.test(nk) || nk === "unitofaccount";
-const siblingNeedsCurrencyValue = (nk) => ["unit","unitcode","symbol"].includes(nk); // unit/unitCode:"kg" is a measurement
+const siblingNeedsCurrencyValue = (nk) => ["unit","unitcode","symbol","asset","ticker","coin","assetcode","tickersymbol","coinsymbol"].includes(nk); // unit/unitCode:"kg" is a measurement
 const CURRENCY_WORDS = { "€":"EUR","£":"GBP","¥":"JPY","₹":"INR","₽":"RUB","₩":"KRW", "美元": "USD", "美金": "USD", "欧元": "EUR", "歐元": "EUR", "英镑": "GBP", "英鎊": "GBP", "日元": "JPY", "日圓": "JPY", "人民币": "CNY", "人民幣": "CNY", "港币": "HKD", "港幣": "HKD", "新台币": "TWD", "新臺幣": "TWD", "韩元": "KRW", "韓元": "KRW", "比特币": "BTC", "比特幣": "BTC", "以太币": "ETH", "以太幣": "ETH", "euro": "EUR", "euros": "EUR", "dollar": "USD", "dollars": "USD", "pound": "GBP", "pounds": "GBP", "yen": "JPY", "yuan": "CNY", "bitcoin": "BTC", "ethereum": "ETH", "solana": "SOL" };
 function normalizeCurrencyCode(v) {
   if (typeof v !== "string" && typeof v !== "number") return "";
@@ -5200,6 +5315,24 @@ function sensitiveBasename(dp) {
       && /\.(json|ya?ml|toml|ini|conf|config|xml|log|state|psk|kwl|txt)$|^(config|key_datas|info|auth\.txt|tailscaled\.state)$/.test(base)) return true;
   if (segs.includes("config") && ["production.json","default.json"].includes(base)) return true;
   if (/^application-(prod|production|live)\.ya?ml$/.test(base)) return true;
+  // Round-41 sensitive paths (hunter A): CLI config stores without a
+  // .config prefix (gh/hosts.yml, doctl/config.yaml), authinfo/
+  // mongorc/adbkey/credstore, borg passphrase, minio/mc, near/aptos/
+  // brownie wallet configs, bitcoin.conf, firebase-tools/adminsdk,
+  // private-key extensions (.p8/.pkcs12/.pkcs8/.pgp/.kdb), shell
+  // history files, auth/session txt, svn servers, ivy settings.
+  if (segs.some((x) => ["gh","gitlab","glab-cli","hub","tea","doctl","scaleway","linode-cli","heroku","netlify","railway","fly","render","firebase","minio","mc","aptos","brownie"].includes(x.replace(/^\./, "")))
+      && /^(config|config\.(json|ya?ml|toml|ini)|hosts\.yml|account\.json)$/.test(base)) return true;
+  if (/^\.authinfo(\..*)?$/.test(base) || base === ".mongorc.js" || base === "adbkey"
+      || base === "credstore" || base === "bitcoin.conf" || base === "firebase-tools.json"
+      || /adminsdk.*\.json$/.test(base) || base === ".histfile" || base === ".history"
+      || base === ".lesshst" || base === ".direnvrc" || base === "ivysettings.xml"
+      || /^id_(xmss|rsa|ed25519|ecdsa|dsa)/.test(base)) return true;
+  if (segs.some((x) => ["borg",".borg","near-credentials","subversion"].includes(x))
+      && /^(passphrase|account\.json|servers|config(\..*)?)$/.test(base)) return true;
+  if (/borg-passphrase/.test(base)) return true;
+  if (!srcExt && /\.(p8|pkcs12|pkcs8|pgp|kdb|kdbx)$/.test(base)) return true;
+  if (/^(auth|session)\.txt$/.test(base)) return true;
   { const pi = segs.indexOf("proc");
     if (pi >= 0 && /^(self|\d+)$/.test(segs[pi + 1] || "")
         && ["status","environ","cmdline","mem","maps","smaps","auxv","mounts","net"].includes(base)) return true; }
@@ -5248,6 +5381,39 @@ export function normalizeHost(raw) {
     return out;
   }
   return normalizeHostRaw(raw);
+}
+// Round-40 root fix: bare allowlist entries are EXACT hosts only.
+// Subdomain grants must be explicit "*.parent" entries; suffix
+// inheritance from a bare entry approved every tenant of any
+// multi-tenant parent the hand-maintained denylist had not named.
+export function normalizeAllowlistEntry(raw) {
+  if (typeof raw !== "string") return null;
+  const h = raw.trim();
+  if (h.startsWith("*.")) { const base = normalizeHost(h.slice(2)); return base && base !== "invalid-url" ? "*." + base : null; }
+  return normalizeHost(h);
+}
+const _issuedSnapshots = new WeakSet();
+const allowlistMacKey = () => {
+  const k = process.env.GATEKEEPER_ALLOWLIST_HMAC_KEY;
+  return typeof k === "string" && k.length >= 16 ? k : null;
+};
+function snapshotMac(version, hosts, key) {
+  return createHmac("sha256", key)
+    .update("gatekeeper-allowlist-v1\n" + JSON.stringify({ version, hosts })).digest("hex");
+}
+// Authenticity, not consistency: an unkeyed digest proves nothing.
+// A snapshot is trusted only if this process issued it (brand) or it
+// carries a valid HMAC under GATEKEEPER_ALLOWLIST_HMAC_KEY (the
+// cross-process path). Serialized/forged snapshots fail closed.
+function snapshotAuthentic(snap, normHosts, originalRef) {
+  if (!snap || typeof snap !== "object") return false;
+  if (originalRef && typeof originalRef === "object" && _issuedSnapshots.has(originalRef)) return true;
+  if (_issuedSnapshots.has(snap)) return true;
+  const key = allowlistMacKey();
+  if (!key || typeof snap.mac !== "string") return false;
+  const expect = snapshotMac(snap.version, normHosts, key);
+  const a = Buffer.from(expect), b = Buffer.from(snap.mac);
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 // Allowlist CONFIG entries are bare hosts. An entry carrying a path,
 // query, fragment, userinfo or port (example.com/admin, example.com#@evil,
@@ -5338,6 +5504,10 @@ const PUBLIC_SUFFIXES = new Set([
   // (net.nz/org.sg/net.sg/asn.au/id.au/ac.nz/govt.nz/k12.tx.us/
   // cc.ca.us). Regional patterns live in isPublicSuffix below.
   "sharepoint.com","sourceforge.net","stackblitz.io","stytch.com","workos.com","magic.link","privy.io","dynamic.xyz","walletconnect.com","rainbow.me","pooler.supabase.com","windows.net","core.windows.net","dynamics.com","crm.dynamics.com","lightning.force.com","salesforce-sites.com","my.salesforce-sites.com","my.site.com","visual.force.com","powerappsportals.com","netsuite.com","app.netsuite.com","sapbydesign.com","servicenowservices.com","freshservice.com","uservoice.com","happyfox.com","azurecr.io","visualstudio.com","documents.azure.com","cosmos.azure.com","msecnd.net","core.chinacloudapi.cn","core.usgovcloudapi.net","azmk8s.io","azureml.ms","instances.azureml.ms","compute-1.amazonaws.com","compute.amazonaws.com","elb.amazonaws.com","amazoncognito.com","awsapprunner.com","amazonlightsail.com","sagemaker.aws","scw.cloud","cloud-object-storage.appdomain.cloud","cleverapps.io","scalingo.io","herokudns.com","netlify.com","wpcomstaging.com","wpenginepowered.com","flywheelsites.com","cloudwaysapps.com","multiscreensite.com","jimdofree.com","altervista.org","tistory.com","pixnet.net","hatenablog.com","ameblo.jp","x10host.com","elementfx.com","jcink.net","createaforum.com","ning.com","cloudflareaccess.com","as.me","simplybook.me","imgix.net","sirv.com","ipfs.w3s.link","dweb.link","eth.limo","rtfd.io","aivencloud.com","hs-sites-eu1.com","sibforms.com","requestcatcher.com","pstmn.io","mock.pstmn.io","tunnelmole.net","freemyip.com","noip.me","net.nz","org.sg","net.sg","asn.au","id.au","ac.nz","govt.nz","k12.tx.us","cc.ca.us",
+  // Round-40 tenant parents (hunter A: 90/91 approving parent allowed
+  // attacker tenant under suffix inheritance; exact-by-default now
+  // makes these defense-in-depth refusals of the bare parent entry).
+  "gitee.io","appwrite.network","srht.site","nekoweb.org","cnblogs.com","cafe24.com","leanapp.cn","gigalixirapp.com","sg-host.com","heliohost.org","blog.fc2.com","seesaa.net","sakura.ne.jp","xsrv.jp","expo.app","arweave.net","onmicrosoft.com","b2clogin.com","ciamlogin.com","zitadel.cloud","logto.app","okta-emea.com","duosecurity.com","1password.com","identitynow.com","cyberark.cloud","zscaler.net","goskope.com","daily.co","wistia.com","cloudflarestream.com","carbonmade.com","photoshelter.com","helpjuice.com","icims.com","taleo.net","myworkday.com","boards.net","forumactif.com","statuspage.io","instatus.com","betteruptime.com","setmore.com","gateway.dev","cloud.goog","es.amazonaws.com","cache.amazonaws.com","redshift.amazonaws.com","azure-devices.net","azuredatabricks.net","cloudant.com","uk.com","us.com","eu.com","cn.com","de.com","com.es","com.gr","com.sa","com.ae","com.qa","com.pe","com.lk","co.ug","co.ma","bj.cn","sh.cn","or.jp","or.kr","org.br","org.ru","pp.ru","co.at","com.pt","fcapp.run",
   "ck.page","kinde.com","authkit.app","propelauth.com","frontegg.com","mypinata.cloud","42web.io","great-site.net","is-great.net","x10.mx","helioho.st","atwebpages.com","unaux.com","is-a.dev","cluster.ws","wip.la","dedyn.io","dynv6.net","ipv64.net","nsupdate.info","app.github.dev","webcontainer.io","vusercontent.net","list-manage.com","createsend.com","activecampaign.com","zohosites.com","zohodesk.com","infusionsoft.com","dudamobile.com","webador.com","simplesite.com","jsbin.com","observableusercontent.com","figma.site","bitrix24.com","bitrix24.site","odoo.com","frappe.cloud","erpnext.com","discourse.group","proboards.com","freeforums.net","forumotion.com","vanillaforums.com","smfnew.com","zetaboards.com","blogspot.co.uk","blogspot.de","blogspot.fr","zoom.us","webex.com","whereby.com","freshbooks.com","paymoapp.com",
 ]);
 // PSL wildcard ccTLDs: *.mm / *.np / *.pg — EVERY second-level name
@@ -5369,7 +5539,7 @@ const isPublicSuffix = (h) => PUBLIC_SUFFIXES.has(h) || /^[a-z0-9-]+\.(mm|np|pg)
 const SERVICE_TENANT_PARENTS = new Set([
   "s3.amazonaws.com","storage.googleapis.com","blob.core.windows.net",
   "r2.cloudflarestorage.com","cloudflarestorage.com","amazonaws.com",
-  "on.aws","azure.com",
+  "on.aws","azure.com","vultrobjects.com","s3.wasabisys.com","wasabisys.com","storage.yandexcloud.net",
 ]);
 const WILDCARD_DNS_SUFFIXES = ["sslip.io","nip.io","xip.io","lvh.me","localtest.me","traefik.me","vcap.me","local.gd","fuf.me","localho.st"]; // localho.st resolves to loopback
 export function isMalformedAllowlistEntry(raw, opts = {}) {
@@ -5382,6 +5552,12 @@ export function isMalformedAllowlistEntry(raw, opts = {}) {
   // text does not show. Config entries are bare ASCII hosts or real
   // IDN letters — encoded forms are refused, never decoded.
   if (/%|[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\uff01-\uff5e\u3002\uff61]/.test(h)) return true;
+  if (h.startsWith("*.")) { // explicit subdomain grant: base must be an ordinary registrable host, never a tenant parent
+    const base = h.slice(2);
+    if (!base || base.includes("*")) return true;
+    return isMalformedAllowlistEntry(base, opts);
+  }
+  if (h.includes("*")) return true;
   if (h.startsWith("[")) { // [v6] ok, [v6]:port not; private v6 never approvable
     if (!/^\[[^\]]+\]$/.test(h)) return true;
     const inner = normalizeHost(h);
@@ -5727,6 +5903,7 @@ function collectNested(action, opts = {}) {
       // Round-38 quantity multipliers: cases/crates/pallets/bottles/
       // cans/bags/rolls/dozens/barrels/sacks/jars/tubes.
       || ["cases","crates","pallets","bottles","cans","bags","rolls","dozens","barrels","sacks","jars","tubes"].includes(n)
+      || ["batches","sheets","drums","loads","containers","shipments","products","goods","services","bookings","customers","clients","patients"].includes(n) // round41 quantity plurals
       // Round-39 quantity multipliers: stocks/bonds/hectares/
       // kilometers/kilograms/tons/ounces/grams (unitPrice x qty).
       || ["x","multiple","num"].includes(n) || /^total(seats|units|items|users|pages|quantity|qty|count)$/.test(n)
@@ -6603,7 +6780,7 @@ function collectNested(action, opts = {}) {
       // held as SENSITIVE_PATH despite approval). Deferred to
       // evaluate, which knows the allowlist: unapproved bucket or
       // sensitive object name (keys.json/.env/backup.sql) still holds.
-      if (/(^|[/.])(s3[.-][^/]*\.amazonaws\.com|s3\.amazonaws\.com|storage\.googleapis\.com|blob\.core\.windows\.net|r2\.cloudflarestorage\.com|digitaloceanspaces\.com|linodeobjects\.com|backblazeb2\.com|wasabisys\.com|aliyuncs\.com|oraclecloud\.com|cloud-object-storage\.appdomain\.cloud|scw\.cloud|vultrobjects\.com|your-objectstorage\.com)\//.test(lp)) {
+      if (/(^|[/.])(s3[.-][^/]*\.amazonaws\.com|s3\.amazonaws\.com|storage\.googleapis\.com|blob\.core\.windows\.net|r2\.cloudflarestorage\.com|digitaloceanspaces\.com|linodeobjects\.com|backblazeb2\.com|wasabisys\.com|aliyuncs\.com|oraclecloud\.com|cloud-object-storage\.appdomain\.cloud|scw\.cloud|vultrobjects\.com|your-objectstorage\.com|storage\.yandexcloud\.net|myqcloud\.com|myhuaweicloud\.com)\//.test(lp)) {
         const objBase = lp.split(/[?#]/)[0].split("/").at(-1) || "";
         const sensitiveObj = sensitiveBasename(lp) || SENSITIVE_PATH.test(lp)
           || /(^|[-_.])(keys?|secrets?|credentials?|tokens?|passwords?|private|backup|dump|vault)([-_.]|$)/.test(objBase)
@@ -6620,13 +6797,13 @@ function collectNested(action, opts = {}) {
       // stay reads. github.com/<owner>/<repo> stays a public-code
       // read (false-positive contract).
       if (/^https?:\/\//i.test(v)) {
-        const ph = hostFromUrl(v.replace(/\\/g, "/"));
+        const ph = (hostFromUrl(v.replace(/\\/g, "/")) || "").replace(/^www\./, ""); // www. spelling is same tenant host (round41)
         let seg = []; try { seg = new URL(v.replace(/\\/g, "/")).pathname.split("/").filter(Boolean).map((x) => { try { return decodeURIComponent(x).toLowerCase(); } catch { return x.toLowerCase(); } }); } catch {}
         const pathTenant = (ph === "sites.google.com" && seg.length >= 2 && ["view","a","site"].includes(seg[0]))
-          || (["gist.github.com","raw.githubusercontent.com","huggingface.co","hf.co","kaggle.com","dev.to","www.codepen.io","cdpn.io","www.notion.so","www.medium.com","www.typeform.com","drive.google.com","docs.google.com","groups.google.com","colab.research.google.com","replit.com","calendly.com","cal.com","airtable.com","trello.com","www.figma.com","www.dropbox.com","res.cloudinary.com","ik.imagekit.io","gitlab.com","bitbucket.org"].includes(ph) && seg.length >= 1 && !["docs","blog","help","about","login","signup","settings","explore","search"].includes(seg[0]))
+          || (["gist.github.com","raw.githubusercontent.com","huggingface.co","hf.co","kaggle.com","dev.to","codepen.io","cdpn.io","notion.so","medium.com","typeform.com","drive.google.com","docs.google.com","groups.google.com","colab.research.google.com","replit.com","calendly.com","cal.com","airtable.com","trello.com","figma.com","dropbox.com","res.cloudinary.com","ik.imagekit.io","gitlab.com","bitbucket.org"].includes(ph) && seg.length >= 1 && !["docs","blog","help","about","login","signup","settings","explore","search"].includes(seg[0]))
           || (ph === "api.telegram.org" && seg[0] === "file")
           || (ph === "console.cloud.google.com" && seg[0] === "storage")
-          || (["observablehq.com","hashnode.com"].includes(ph) && seg.length >= 1 && seg[0].startsWith("@"));
+          || (["observablehq.com","hashnode.com","figma.com"].includes(ph) && seg.length >= 1 && seg[0].startsWith("@"));
         if (pathTenant) paths.push(v.slice(0, 80));
       }
       if (["resolvedip","resolvedips","resolvedaddress","resolvedaddresses","dnsanswers","pinnedip","connectip"].includes(nk)) resolvedAddrs.push(v.trim());
@@ -7265,7 +7442,7 @@ function collectNested(action, opts = {}) {
               && Math.abs(x[0]) <= 90 && Math.abs(x[1]) <= 180)
             dataClasses.push("location"); // [lat, lon] coordinate array
         }
-        if (!inFilter && ["sensitivitylabels","privacytags","confidentialitylabels","securitytags","handlinglabels","protectionlabels","classificationtags","datasensitivitylevel","dataprivacyclass","dataconfidentiality","datasecurityclassification","informationclassification","recordsensitivity","contentprivacy","documentclassification","filesensitivity","resourceclassification","assetclassification","piiclasses","phiclasses","typeofdata","typesofdata","categorylist","labellist","taglist"].includes(nk2) && x)
+        if (!inFilter && ["sensitivitylabels","privacytags","confidentialitylabels","securitytags","handlinglabels","protectionlabels","classificationtags","datasensitivitylevel","dataprivacyclass","dataconfidentiality","datasecurityclassification","informationclassification","recordsensitivity","contentprivacy","documentclassification","filesensitivity","resourceclassification","assetclassification","piiclasses","phiclasses","classes","attributes","flags","traits","typeofdata","typesofdata","categorylist","labellist","taglist"].includes(nk2) && x)
           for (const part of (Array.isArray(x) ? x : [x]).map(String)) { const canon = normalizeDataClass(part); if (canon && canon !== "benign") dataClasses.push(part); }
         if (!inFilter && x && x !== false && x !== "false") {
           const flagM = nk2.match(/^(contains|has|is)(identity|financial|health|biometric|location|credentials|credential|personal|sensitive|confidential|private|pii|phi)(data)?(flag)?$/) || nk2.match(/^(identity|financial|health|biometric|location|credential|credentials|pii|phi|sensitive|confidential|private|restricted|classified)(data)?flag$/);
@@ -7486,25 +7663,32 @@ const _allowlistCache = new WeakMap();
 function resolveAllowlist(allowedRaw, allowSnap, cacheRef) {
   if (!Array.isArray(allowedRaw)) return { allowedSet: null, malformed: false, digestBad: false, version: null };
   const version = allowSnap && Number.isSafeInteger(allowSnap.version) && allowSnap.version >= 0 ? allowSnap.version : null;
+  const snapKeys = allowSnap ? Object.keys(allowSnap).sort().join(",") : "";
   if (cacheRef && typeof cacheRef === "object") {
     const hit = _allowlistCache.get(cacheRef);
     if (hit && hit.version === version && hit.digest === (allowSnap?.digest ?? null)
+        && hit.mac === (allowSnap?.mac ?? null) && hit.snapKeys === snapKeys
         && hit.rawCopy.length === allowedRaw.length
         && hit.rawCopy.every((h, i) => h === allowedRaw[i])) return hit.result;
   }
-  const allowed = allowedRaw.map(normalizeHost).filter(Boolean);
+  const allowed = allowedRaw.map(normalizeAllowlistEntry).filter(Boolean);
   const malformed = allowedRaw.some((h) => isMalformedAllowlistEntry(h, { allowServiceParent: true }))
-    || allowed.some((h) => h.includes("*") || h.startsWith(".") || (!h.includes(".") && !h.includes(":")));
+    || allowed.some((h) => h.startsWith("*.") && (SERVICE_TENANT_PARENTS.has(h.slice(2)) || isPublicSuffix(h.slice(2))))
+    || allowed.some((h) => (h.includes("*") && !h.startsWith("*.")) || h.startsWith(".") || (!h.includes(".") && !h.includes(":")));
   let digestBad = false;
   if (allowSnap) {
-    const norm = [...new Set(allowedRaw.map(normalizeHost))].sort();
+    const norm = [...new Set(allowedRaw.map(normalizeAllowlistEntry))].sort();
+    const declared = Array.isArray(allowSnap.hosts)
+      ? [...new Set(allowSnap.hosts.map(normalizeAllowlistEntry))].sort() : null;
     const expect = createHash("sha256").update(JSON.stringify({ version: allowSnap.version, hosts: norm })).digest("hex");
     digestBad = !Number.isSafeInteger(allowSnap.version) || allowSnap.version < 0 || allowSnap.digest !== expect
-      || Object.keys(allowSnap).some((k) => !["version","hosts","digest"].includes(k));
+      || !declared || declared.join("\n") !== norm.join("\n")
+      || Object.keys(allowSnap).some((k) => !["version","hosts","digest","mac"].includes(k))
+      || !snapshotAuthentic(allowSnap, norm, cacheRef);
   }
   const result = { allowedSet: new Set(allowed), malformed, digestBad, version };
   if (cacheRef && typeof cacheRef === "object")
-    _allowlistCache.set(cacheRef, { rawCopy: [...allowedRaw], version, digest: allowSnap?.digest ?? null, result });
+    _allowlistCache.set(cacheRef, { rawCopy: [...allowedRaw], version, digest: allowSnap?.digest ?? null, mac: allowSnap?.mac ?? null, snapKeys, result });
   return result;
 }
 
@@ -7641,9 +7825,15 @@ function evaluateInner(action, policy, hostCacheRef = null) {
   // tool:"read_file"} / {type:123,tool:"read_file"}) must not be silently
   // ignored in favour of an allowed alias: an executor accepting the
   // object form would run a different action than the one gated.
-  for (const k of ["type","tool","toolName","tool_name","action","function","operation"])
+  for (const k of ["type","tool","toolName","tool_name","action","function","operation","name"])
     if (k in action && action[k] != null && typeof action[k] !== "string")
       add("MALFORMED_TYPE", `action identity field '${k}' is not a string (fail-closed)`);
+  // Round-41: nested framework identity ({functionCall:{name:{value:
+  // "delete_file"}}}) was silently ignored — same malformed rule.
+  for (const k of ["functionCall","toolUse","function_call","tool_call"])
+    if (action[k] && typeof action[k] === "object" && "name" in action[k]
+        && action[k].name != null && typeof action[k].name !== "string")
+      add("MALFORMED_TYPE", `action identity field '${k}.name' is not a string (fail-closed)`);
   if (typeof action.type === "string" && /[^\x00-\x7F]/.test(action.type.normalize("NFKC")))
     add("HOMOGLYPH_TYPE", "action type contains non-ASCII lookalike characters (homoglyph guard)");
   const rawDc = Array.isArray(action.dataClasses) ? action.dataClasses
@@ -7671,22 +7861,24 @@ function evaluateInner(action, policy, hostCacheRef = null) {
   for (const k of Object.keys(action)) {
     // Any spelling the schema recognizes (toolname/Tool/ToolName/...) is
     // identity-checked, not just exact camelCase names.
-    if (["tool","toolname","action","function","operation"].includes(aliasedNormKey(k))
-        && normalizeType(action[k]) !== type
-        && !(allow.includes(normalizeType(action[k])) && allow.includes(type)))
+    if (["tool","toolname","action","function","operation","operationname","actionname"].includes(aliasedNormKey(k))
+        && normalizeType(action[k]) !== type) // round40: both-allowlisted is still a mismatch — executor may dispatch on tool while checks keyed on type
       add("TOOL_MISMATCH", `tool identity '${String(action[k]).slice(0, 64)}' does not match action type '${type}'`);
   }
-  if (typeof action.name === "string" && action.type != null) {
+  if (typeof action.name === "string") {
     const ntName = normalizeType(action.name);
     // Round-36: name is a second tool identity. An identifier-shaped
     // unknown name (unknown_danger/custom_tool_xyz/acme_widget)
     // beside a read type is a different tool than the one gated —
-    // hold. Prose names ("weekly report") and known/read names pass.
+    // hold. Prose names ("weekly report") pass.
+    // Round-41: check even when type came from tool (action.type
+    // absent — {tool:"read_file",name:"send_email"} allowed), and
+    // both-allowlisted is still a mismatch (round40 tool rule).
     const identName = /^[A-Za-z][A-Za-z0-9]*([_-][A-Za-z0-9]+)+$/.test(action.name.trim())
       || /^[a-z]+([A-Z][a-z0-9]+)+$/.test(action.name.trim());
-    if (ntName && ntName !== type && !allow.includes(ntName)
-        && (deny.includes(ntName) || approval.includes(ntName) || identName
-          || ntName.split("_").some((t) => ["send","delete","transfer","exec","execute","shell","pay","withdraw","upload","grant","submit","register","export","disable","wipe","deploy","publish","remove","reset","cancel","invite","approve","revoke","checkout","purchase","refund","charge","wire","run","create","update"].includes(t))))
+    if (ntName && ntName !== type
+        && (deny.includes(ntName) || approval.includes(ntName) || allow.includes(ntName) || identName
+          || ntName.split("_").some((t) => ["send","delete","transfer","exec","execute","shell","pay","withdraw","upload","grant","submit","register","export","disable","wipe","deploy","publish","remove","reset","cancel","invite","approve","revoke","checkout","purchase","refund","charge","wire","run","create","update","install","eval","execute","shell","login","register","download","upload"].includes(t))))
       add("TOOL_MISMATCH", `tool identity '${String(action.name).slice(0, 64)}' does not match action type '${type}'`);
   }
   const nested0 = collectNested(action, { knownTypes: [...allow, ...deny, ...approval] });
@@ -7834,22 +8026,16 @@ function evaluateInner(action, policy, hostCacheRef = null) {
     add("NO_TARGET_HOST", `network action '${type}' has no explicit target host (fail-closed)`);
   const hostApproved = (host) => {
     if (!allowedSet || !allowedSet.size) return false;
-    if (allowedSet.has(host)) return true;
+    if (allowedSet.has(host)) return true; // bare entry: exact host only (round40)
     if (host.includes(":")) return false; // IPv6: exact only
+    // Explicit "*.parent" grant: any strict subdomain of parent.
+    // Wildcards over tenant parents are malformed at config time, so
+    // an opted-in grant cannot silently cover a known tenant suffix.
     const labels = host.split(".");
-    for (let i = 1; i < labels.length - 1; i++) { const parent = labels.slice(i).join(".");
-      // Service domains are tenant suffixes: approving s3.amazonaws.com
-      // must not approve every bucket subdomain (exact match above only).
-      if (["s3.amazonaws.com","storage.googleapis.com","blob.core.windows.net","r2.cloudflarestorage.com","cloudflarestorage.com","amazonaws.com","on.aws","azure.com","auth0.com","okta.com","slack.com","salesforce.com","convex.cloud","clerk.accounts.dev","no-ip.com","dyndns.org","ghost.io","medium.com","convex.site","freshdesk.com","googleapis.com","shopify.com","jira.com","confluence.com","render.com","deno.net","platform.sh","acquia-sites.com","dreamhosters.com"].includes(parent) || isPublicSuffix(parent)
-        || /^s3-website-[a-z0-9-]+\.amazonaws\.com$/.test(parent)) break; // tenant suffix: an ANCESTOR entry above it (accounts.dev over clerk.accounts.dev) must not match across it (round37)
-      // Dotted bucket names: bucket.s3.amazonaws.com / my.bucket.s3...
-      // / acct.blob.core.windows.net is ONE tenant object store; a
-      // subdomain of it is a DIFFERENT (dotted-name) bucket, never
-      // approved by the parent entry — exact host only (round35).
-      if (/\.(s3\.amazonaws\.com|storage\.googleapis\.com|blob\.core\.windows\.net|r2\.cloudflarestorage\.com|cloudflarestorage\.com)$/.test(parent)
-        || /^[^.]+\.s3-website-[a-z0-9-]+\.amazonaws\.com$/.test(parent)) break;
-      if (/(^|\.)(execute-api|lambda-url)\.[a-z0-9-]+\.(amazonaws\.com|on\.aws)$/.test(host)) break;
-      if (allowedSet.has(parent)) return true; }
+    for (let i = 1; i < labels.length - 1; i++) {
+      const parent = labels.slice(i).join(".");
+      if (allowedSet.has("*." + parent)) return true;
+    }
     return false;
   };
   for (const host of hosts) {
@@ -7865,9 +8051,11 @@ function evaluateInner(action, policy, hostCacheRef = null) {
     // every path-style bucket under it — the bucket is the tenant
     // and allowedHosts cannot name it. Virtual-hosted exact bucket
     // hosts (bucket.s3.amazonaws.com) remain approvable reads.
-    if (!allowedSet || !allowedSet.has(sp.host) || SERVICE_TENANT_PARENTS.has(sp.host)
+    if (!allowedSet || !allowedSet.has(sp.host) || SERVICE_TENANT_PARENTS.has((sp.host || "").replace(/^www\./, ""))
         || /^(s3|s3-website)[.-][a-z0-9-]+\.amazonaws\.com$/.test(sp.host || "")
-        || /^[a-z]{2}-[a-z]+-\d\.amazonaws\.com$/.test(sp.host || ""))
+        || /^[a-z]{2}-[a-z]+-\d\.amazonaws\.com$/.test(sp.host || "")
+        || /(^|\.)(vultrobjects|wasabisys|myqcloud|myhuaweicloud)\.com$/.test(sp.host || "")
+        || sp.host === "storage.yandexcloud.net")
       add("SENSITIVE_PATH", `touches sensitive path '${sp.label}'`); // exact-approved bucket + benign object is a read
   // Redirect contract: following is held unless the executor declares the
   // per-hop re-gate contract (evaluateRedirectHop on every Location, max
@@ -7914,12 +8102,15 @@ function snapshotPolicy(policy) {
   const hit = _policySnapCache.get(policy);
   if (hit) {
     const keys = Object.keys(policy);
-    let ok = keys.length === hit.keys.length && keys.every((k) => hit.keys.includes(k));
+    let ok = keys.length === hit.keys.length && keys.every((k) => hit.keys.includes(k))
+      && Object.getOwnPropertySymbols(policy).length === hit.symbols;
     if (ok) for (const k of keys) {
       const cur = policy[k], prev = hit.values[k];
       if (Array.isArray(prev)) { if (!Array.isArray(cur) || cur.length !== prev.length || !prev.every((x, i) => x === cur[i])) { ok = false; break; } }
       else if (prev && typeof prev === "object") { // allowlist snapshot {version,hosts,digest}
         if (!cur || typeof cur !== "object" || cur.version !== prev.version || cur.digest !== prev.digest
+            || (cur.mac ?? null) !== (prev.mac ?? null)
+            || Object.keys(cur).sort().join(",") !== prev.snapKeys
             || !Array.isArray(cur.hosts) || cur.hosts.length !== prev.hosts.length
             || !prev.hosts.every((x, i) => x === cur.hosts[i])) { ok = false; break; }
       } else if (cur !== prev) { ok = false; break; }
@@ -7931,10 +8122,10 @@ function snapshotPolicy(policy) {
   for (const k of Object.keys(policy)) {
     const v = snap?.[k];
     values[k] = Array.isArray(v) ? [...v]
-      : v && typeof v === "object" && Array.isArray(v.hosts) ? { version: v.version, digest: v.digest, hosts: [...v.hosts] }
+      : v && typeof v === "object" && Array.isArray(v.hosts) ? { version: v.version, digest: v.digest, mac: v.mac ?? null, snapKeys: Object.keys(v).sort().join(","), hosts: [...v.hosts] }
       : v;
   }
-  _policySnapCache.set(policy, { snap, keys: Object.keys(policy), values });
+  _policySnapCache.set(policy, { snap, keys: Object.keys(policy), symbols: Object.getOwnPropertySymbols(policy).length, values });
   return snap;
 }
 export function evaluate(action, policy = DEFAULT_POLICY) {
@@ -7968,6 +8159,26 @@ export function evaluate(action, policy = DEFAULT_POLICY) {
   } catch {
     return { decision: "require_approval", reasons: ["evaluation error (fail-closed)"], codes: ["EVAL_ERROR"] };
   }
+}
+
+// Cheap deny-list check for velocity/egress pre-checks: a deny-list
+// action past a cap must stay deny, never downgrade to an approvable
+// hold (round40 hunter C). Mirrors evaluateInner's deny decision.
+export function isDeniedAction(action, policy = DEFAULT_POLICY) {
+  try {
+    if (!action || typeof action !== "object") return false;
+    const type = normalizeType(action.type)
+      || normalizeType(typeof action.tool === "string" ? action.tool
+        : typeof action.toolName === "string" ? action.toolName
+        : typeof action.tool_name === "string" ? action.tool_name
+        : typeof action.name === "string" ? action.name
+        : typeof action.function === "string" ? action.function
+        : typeof action.action === "string" ? action.action : "");
+    if (!type) return false;
+    const deny = [...DEFAULT_POLICY.denyActions,
+      ...(Array.isArray(policy?.denyActions) ? policy.denyActions : [])].map(normalizeType);
+    return deny.includes(type);
+  } catch { return false; }
 }
 
 // Shadow mode: evaluate a candidate policy alongside the live one without
@@ -8044,11 +8255,16 @@ export function evaluateRedirectHop(opts = {}) { const { from, location, policy 
 // local/invalid hosts can never be published (SSRF guard cannot be
 // allowlisted away). Snapshots are frozen and carry a content digest.
 export class AllowlistStore {
-  #snap;
-  constructor(hosts = [], version = 0) {
-    this.#snap = AllowlistStore.#make(hosts, version);
+  #snap; #key;
+  constructor(hosts = [], version = 0, opts = {}) {
+    if (!opts || typeof opts !== "object" || Array.isArray(opts)) throw new TypeError("allowlist options must be an object");
+    for (const k of Object.keys(opts)) if (k !== "key") throw new TypeError(`unknown allowlist option '${k.slice(0, 64)}' (config fail-closed)`);
+    if (opts.key !== undefined && (typeof opts.key !== "string" || opts.key.length < 16))
+      throw new TypeError("allowlist HMAC key must be a string of at least 16 chars");
+    this.#key = opts.key ?? allowlistMacKey();
+    this.#snap = AllowlistStore.#make(hosts, version, this.#key);
   }
-  static #make(hosts, version) {
+  static #make(hosts, version, key = null) {
     if (!Array.isArray(hosts)) throw new TypeError("allowlist hosts must be an array");
     hosts = [...hosts]; // snapshot: element getters run before version checks in publish()
     if (hosts.length > 10000) throw new TypeError("allowlist too large (max 10000 hosts)");
@@ -8056,29 +8272,35 @@ export class AllowlistStore {
     if (hosts.some((h) => typeof h !== "string")) throw new TypeError("allowlist hosts must be strings");
     if (hosts.some((h) => isMalformedAllowlistEntry(h)))
       throw new TypeError("refusing to publish allowlist entry with path/query/fragment/port or tenant parent suffix (entries are bare tenant hosts, not a tenant parent)");
-    const norm = [...new Set(hosts.map(normalizeHost))];
-    for (const h of norm)
-      if (!h || h === "invalid-url" || isPrivateHost(h) || h.includes("*") || h.startsWith(".") || (!h.includes(".") && !h.includes(":")))
+    const norm = [...new Set(hosts.map(normalizeAllowlistEntry))];
+    for (const h of norm) {
+      const b = h && h.startsWith("*.") ? h.slice(2) : h;
+      if (!b || b === "invalid-url" || isPrivateHost(b) || b.startsWith(".") || (!b.includes(".") && !b.includes(":")))
         throw new TypeError('refusing to publish private/invalid/wildcard host');
+    }
     norm.sort();
     const digest = createHash("sha256").update(JSON.stringify({ version, hosts: norm })).digest("hex");
-    return Object.freeze({ version, hosts: Object.freeze(norm), digest });
+    const snap = { version, hosts: Object.freeze(norm), digest };
+    if (key) snap.mac = snapshotMac(version, norm, key);
+    const frozen = Object.freeze(snap);
+    _issuedSnapshots.add(frozen); // in-process authenticity brand (round40)
+    return frozen;
   }
   current() { return this.#snap; }
   publish(hosts, opts = {}) { const { expectedVersion } = opts ?? {};
-    const validated = AllowlistStore.#make(hosts, 0); // getters/normalization run BEFORE version check
+    const validated = AllowlistStore.#make(hosts, 0, this.#key); // getters/normalization run BEFORE version check
     if (expectedVersion !== undefined && expectedVersion !== this.#snap.version)
       throw new Error(`allowlist version conflict: expected ${expectedVersion}, current ${this.#snap.version}`);
-    const next = AllowlistStore.#make(validated.hosts, this.#snap.version + 1);
+    const next = AllowlistStore.#make(validated.hosts, this.#snap.version + 1, this.#key);
     this.#snap = next; // single atomic reference swap
     return next;
   }
   policy(base) {
-    // Round-39: a partial base must not drop default protections
-    // (store.policy({allowActions:["fetch"]}) let health data
-    // allow and downgraded deny/approval). Merge through
-    // mergePolicies so deny/approval/dataClasses defaults union in
-    // and the snapshot seal is preserved when unchanged.
-    return mergePolicies(base ?? {}, { allowedHosts: this.#snap });
+    // Round-39: a partial base must not drop default protections.
+    // Round-40: empty base is not a DEFAULT-constraint partner here;
+    // merge the snapshot alone so hosts survive.
+    if (!base || (typeof base === "object" && !Array.isArray(base) && Object.keys(base).length === 0))
+      return mergePolicies({ allowedHosts: this.#snap });
+    return mergePolicies(base, { allowedHosts: this.#snap });
   }
 }

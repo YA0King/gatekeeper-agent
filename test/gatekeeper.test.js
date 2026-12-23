@@ -118,8 +118,12 @@ test("whitelist ALLOW: network action needs explicit host allowlist", () => {
   assert.equal(evaluate({ type: "fetch" }).decision, "require_approval");
   assert.equal(evaluate({ type: "read_page", host: "evil.example" },
     { ...DEFAULT_POLICY, allowedHosts: ["example.com"] }).decision, "require_approval");
+  // Round-40 exact-by-default: bare entry approves only itself;
+  // subdomain grants are explicit "*.parent" entries.
   assert.equal(evaluate({ type: "fetch", url: "https://api.example.com/x" },
-    { ...DEFAULT_POLICY, allowedHosts: ["example.com"] }).decision, "allow");
+    { ...DEFAULT_POLICY, allowedHosts: ["example.com"] }).decision, "require_approval");
+  assert.equal(evaluate({ type: "fetch", url: "https://api.example.com/x" },
+    { ...DEFAULT_POLICY, allowedHosts: ["*.example.com"] }).decision, "allow");
 });
 test("exception exits are redacted and fail-closed", () => {
   const evil = { type: "calculate" };

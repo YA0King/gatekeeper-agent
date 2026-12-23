@@ -73,7 +73,7 @@ test("r10-5: approval DAG budget, clock validation, quota reentrancy", () => {
   assert.equal(store.approve(id, "owner").ok, true);
   assert.equal(store.reserve(id, { type: "list", params: dag }).ok, true);
   const badClock = new ApprovalStore(60000, { now: () => "soon" });
-  assert.throws(() => badClock.request({ type: "list" }));
+  assert.equal(badClock.request({ type: "list" }).ok, false); // round36: refusal is {ok:false}, fail-closed
   let inner = null;
   const reentrant = new ApprovalStore(60000, { maxPending: 1, now: () => {
     if (!inner) { inner = "x"; try { reentrant.request({ type: "list" }); } catch {} }

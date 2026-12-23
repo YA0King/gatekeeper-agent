@@ -212,7 +212,7 @@ test("r33B7: approver/agentDid redact window (perf + boundary secret still scrub
   t0 = Date.now();
   const st = new ApprovalStore();
   const id = st.request({ type: "delete" });
-  assert.equal(st.approve(id, big).ok, true);
+  assert.equal(st.approve(id, big).ok, false); // round41: oversize approver refused outright
   assert.ok(Date.now() - t0 < 5000, `approval approver took ${Date.now() - t0}ms`);
 
   // Secret crossing the stored-slice boundary is still scrubbed:

@@ -19,6 +19,10 @@ tests against; a change that breaks one is a vulnerability, not a refactor.
 - **Deny overrides.** Merging policies can only tighten. Allowlist entries
   that are public suffixes (co.uk, github.io, run.app, …), private hosts,
   or carry path/port/userinfo are refused, never truncated into approval.
+  Bare entries are exact hosts only; subdomain grants are explicit
+  `"*.parent"` entries (never over a tenant parent). Allowlist snapshots
+  are authentic only when store-issued in-process or HMAC-verified;
+  an unkeyed content digest is never a trust check.
 - **Spend is counted at full value.** Amount aliases, spelled-out amounts,
   unit-price × quantity, multipliers/installments, cents conversion, and
   non-USD units (unknown USD value = hold) all count. Velocity caps count

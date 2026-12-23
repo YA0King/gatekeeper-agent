@@ -1,5 +1,73 @@
 # Changelog
 
+## Unreleased — round 41b hunter A/B + DeepSeek identity review
+- name identity: both-allowlisted name mismatch holds (round40 tool
+  rule); name checked even when type derives from tool; non-string
+  name / nested functionCall.name fail closed; operationName and
+  install/eval name verbs are dispatch identities.
+- Approver padding past 4096 refused (whitespace/control padding
+  dodged self-approval via truncated head).
+- Card split across fields with separators inside shards caught
+  (digit-group rejoin, Luhn-gated); split-secret tail shard scrubbed
+  in redact (consecutive token leaves whose join is secret-shaped).
+- reserveSpend snapshots once and returns frozen action +
+  snapshotDigest (round40 recordSpend rule); throwing clock and
+  hostile Proxy fail as values in gate/reserve/record/request.
+- verifyAgainstAnchor whitelist-snapshots the checkpoint once
+  (flipping getters could split MAC vs conclusion).
+- Amount: notional/exposure/positionSize/orderSize nouns,
+  asset/ticker/coin currency siblings, products/goods/services/
+  bookings/customers/clients/patients multipliers, pricePer<X> and
+  member/user/night *Rate unit prices.
+- Sensitive paths: CLI config stores without .config prefix,
+  .authinfo/.mongorc/adbkey/credstore/bitcoin.conf/adminsdk,
+  .p8/.pkcs12/.pkcs8/.pgp/.kdb, history files, auth/session txt.
+- Path tenants: www. spelling is the same tenant host; figma @user;
+  vultrobjects/wasabisys/yandex/myqcloud/myhuaweicloud object
+  buckets are path tenants. dataClasses classes/attributes/flags
+  arrays declare classes.
+- Multi-model: Jarvis GPT-6/Sol paused (service_paused, 0 tokens);
+  DeepSeek-v4.1-flash identity review 35,560 tokens first call
+  (reasoning-exhausted, empty) + focused retry, original
+  reviews/review-deepseek-round41-20261223.md.
+- Tests 531 -> 531 (test/dig-round41b-20261223.test.js, 7 tests).
+
+## Unreleased — round 41 root-cause hardening (exact allowlist + snapshot authenticity)
+- BREAKING: bare `allowedHosts` entries are exact hosts only. Subdomain
+  grants must be explicit `"*.parent"` entries; wildcards over tenant
+  parents (github.io, gitee.io, ...) are refused. Suffix inheritance
+  approved every tenant of any multi-tenant parent the denylist had
+  not named (hunter A: 90/91 parents). 90 more tenant parents added
+  as defense-in-depth. Merge intersection understands exact/wildcard;
+  an explicit `{}` partner constrains hosts to DEFAULT (none).
+- Snapshot authenticity: `AllowlistStore` snapshots carry an in-process
+  brand; cross-process snapshots need HMAC
+  (`GATEKEEPER_ALLOWLIST_HMAC_KEY` or `new AllowlistStore(hosts, v, {key})`).
+  Forged/serialized digest-only snapshots fail closed in evaluate+merge.
+  Cache validation covers snapshot extra keys/mac and policy symbol keys.
+- Amount: arrears/debts/withholding/deduction/severance/per-diem/
+  *Allowance/cashAdvance/drawdown/overdraft/capture/refunds/
+  receivables/payables count; structural `per<X>` unit price x quantity
+  (perPair/perBatch/perContainer...; perPage stays pagination).
+- `parseActionJson` depth (256) + total-key (100k) caps (parser DoS:
+  4MB of `[` was 473MB RSS). Velocity/batch caps no longer downgrade
+  deny-list actions to approvable holds. Audit blanks cross-field
+  secret shards; BOM audit logs recover. t3 auth timeout timer no
+  longer unref'd (silent exit-0 with no verdict).
+- Tests 518 -> 531 (test/dig-round41-20261222.test.js, 6 tests).
+
+## Unreleased — round 40 multi-model source review (Jarvis GPT-6 + Sol 6.1)
+- type/tool identity mismatch holds even when both are allowlisted
+  (executor may dispatch on tool while checks keyed on type).
+- Date values snapshot to immutable ISO strings (a cloned Date stayed
+  mutable via setTime after approval reserve).
+- AuditLog.verify() verifies the backing file, not stale memory;
+  blank lines between entries are corruption (trailing CRLF padding
+  still tolerated). verifyAgainstAnchor is disk-aware.
+- recordSpend() snapshots once and returns the frozen action +
+  snapshotDigest (getter TOCTOU: $1 accounted, $1000 executed).
+- Tests 513 -> 518 (test/dig-round40-20261222.test.js, 5 tests).
+
 ## Unreleased — dig loop round 39 (tenant parents + regional patterns, path tenants, amount undercount, sensitive CLI paths, dataClasses camelCase FP, fragment default protection, allowlist laundering)
 - Tenant parents refused at evaluate + merge + AllowlistStore:
   sharepoint.com, sourceforge.net, stackblitz.io, stytch.com,

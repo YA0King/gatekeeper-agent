@@ -1,10 +1,10 @@
 # Gatekeeper — a permission gate & audit log for AI agents
 
 <!-- Badges: enable after CI setup
-[![tests](https://img.shields.io/badge/tests-513%20passing-brightgreen)](#run-it)
+[![tests](https://img.shields.io/badge/tests-531%20passing-brightgreen)](#run-it)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 -->
-![tests: 513 passing](https://img.shields.io/badge/tests-513%20passing-brightgreen)
+![tests: 531 passing](https://img.shields.io/badge/tests-531%20passing-brightgreen)
 ![license: MIT](https://img.shields.io/badge/license-MIT-blue)
 ![node: >=18](https://img.shields.io/badge/node-%3E%3D18-brightgreen)
 
@@ -228,7 +228,7 @@ the real gate is the Node library/CLI above).
 
 ```bash
 npm install
-npm test                 # 513 tests: fail-closed, red-team bypass constructions, redaction corpus, chain/HMAC/anchor attacks,
+npm test                 # 531 tests: fail-closed, red-team bypass constructions, redaction corpus, chain/HMAC/anchor attacks,
                          # approval binding + two-phase + clock skew, policy merge + shadow mode,
                          # BIP39 mnemonic detection, velocity caps, CLI stdin/JSON/exit codes,
                          # seeded property tests (2,000 random actions) and chaos inputs
@@ -332,9 +332,12 @@ agent may do at all, and proves afterwards what it did.
   `resolvedIp`/`dnsAnswers` fields carrying private addresses are held.
 - Allowlist publishing: use `AllowlistStore` — versioned snapshots,
   validate-then-swap atomic publish, `expectedVersion` compare-and-swap,
-  private/invalid hosts refused, content digest per snapshot; verdicts
-  carry `allowlistVersion`. Subdomains of an allowlisted host are
-  allowed; list exact hosts if a tenant subdomain is not trusted.
+  private/invalid hosts refused; verdicts carry `allowlistVersion`.
+  Bare entries are exact hosts only; subdomain grants must be explicit
+  `"*.parent"` entries (wildcards over tenant parents are refused).
+  Snapshots are authentic only when store-issued in-process or HMAC'd
+  (`GATEKEEPER_ALLOWLIST_HMAC_KEY`, >=16 chars, for cross-process use);
+  a bare content digest is forgeable and is not trusted.
 - Cloud/control-plane paths (object-store hosts, `/admin`, K8s
   secrets/serviceaccount token, instance-metadata paths) are held even
   on allowlisted hosts.

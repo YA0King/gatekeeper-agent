@@ -36,7 +36,9 @@ test("r39-1: tenant parents + regional patterns refused; exact tenant approves",
     { ...DEFAULT_POLICY, allowedHosts: ["tenant1.sharepoint.com"] });
   allow({ type: "fetch", url: "https://o1.ingest.sentry.io/x" },
     { ...DEFAULT_POLICY, allowedHosts: ["o1.ingest.sentry.io"] });
-  allow({ type: "fetch", url: "https://sub.example.com/x" });
+  hold({ type: "fetch", url: "https://sub.example.com/x" }); // round41 exact-by-default
+  allow({ type: "fetch", url: "https://sub.example.com/x" },
+    { ...DEFAULT_POLICY, allowedHosts: ["*.example.com"] });
 });
 
 test("r39-2: path tenants hold; exact bucket / root / github code read allow", () => {
@@ -142,8 +144,10 @@ test("r39-7: allowlist laundering refused; snapshot seal rules", () => {
   hold({ type: "fetch", url: "https://evil.example/x" },
     { ...DEFAULT_POLICY, allowedHosts: extra });
   // Intersection subset is not re-signed under the input version.
-  const a = { version: 5, hosts: ["a.example.com", "b.example.com"], digest: digest(5, ["a.example.com", "b.example.com"]) };
-  const b = { version: 5, hosts: ["b.example.com", "c.example.com"], digest: digest(5, ["b.example.com", "c.example.com"]) };
+  // Round-40: snapshots must be store-issued (brand) or HMAC'd;
+  // hand-forged digest-only snapshots are refused (see round40 test).
+  const a = new AllowlistStore(["a.example.com", "b.example.com"], 5).current();
+  const b = new AllowlistStore(["b.example.com", "c.example.com"], 5).current();
   assert.deepEqual(mergePolicies({ allowedHosts: a }, { allowedHosts: b }).allowedHosts,
     ["b.example.com"]);
   // Unchanged single snapshot keeps its seal.

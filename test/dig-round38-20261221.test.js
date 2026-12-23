@@ -48,7 +48,9 @@ test("r38A1: 56 tenant parents refused evaluate+merge+store; exact tenant approv
   }
   allow({ type: "fetch", url: "https://tenant1.kinde.com/x" },
     { ...DEFAULT_POLICY, allowedHosts: ["tenant1.kinde.com"] });
-  allow({ type: "fetch", url: "https://sub.example.com/x" });
+  hold({ type: "fetch", url: "https://sub.example.com/x" }); // round41 exact-by-default
+  allow({ type: "fetch", url: "https://sub.example.com/x" },
+    { ...DEFAULT_POLICY, allowedHosts: ["*.example.com"] });
 });
 
 test("r38A2: digit-suffix amount keys 22 count; seedValue2/budget2 FP intact", () => {

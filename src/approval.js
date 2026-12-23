@@ -186,7 +186,9 @@ export class ApprovalStore {
     this._pruneExpired();
     { const why = quotaWhy(); if (why) return { ok: false, why }; }
     const id = randomBytes(16).toString("hex");
-    const issuedAt = this.now(); // caller clock may re-enter request(): recheck quota after it
+    let issuedAt; try { issuedAt = this.now(); } catch { return { ok: false, why: "clock returned non-finite time (fail-closed)", retryable: true }; }
+    if (!Number.isFinite(issuedAt)) return { ok: false, why: "clock returned non-finite time (fail-closed)", retryable: true };
+    // caller clock may re-enter request(): recheck quota after it
     { const why = quotaWhy(); if (why) return { ok: false, why }; }
     this.pending.set(id, {
       digest, contextDigest,
@@ -207,12 +209,13 @@ export class ApprovalStore {
     if (!p || !this._live(p, tNow)) return { ok: false, why: "unknown or expired approval" };
     if (p.approvedBy) return { ok: false, why: "already approved (approver cannot be swapped)" };
     if (typeof approver !== "string") return { ok: false, why: "approver identity (string) required" };
-    // Round-37: slice BEFORE trim/normId/regex — a 20MB approver was
-    // fully normalized before truncation. Stored identity caps at
-    // 200 chars anyway; a longer approver is judged on its head
-    // (self-approval padding past the window fails closed as empty
-    // or mismatched, never approves).
-    const approverB = approver.length > 4096 ? approver.slice(0, 4096) : approver;
+    // Round-41: an approver past the window is refused outright.
+    // Slicing first (round37) let whitespace/control padding push the
+    // real identity past 4096 so the truncated head ("did:ag") dodged
+    // the self-approval check and approved. Stored identity caps at
+    // 200 chars; no legitimate approver needs >4096.
+    if (approver.length > 4096) return { ok: false, why: "approver identity too long (fail-closed)" };
+    const approverB = approver;
     if (!approverB.trim()) return { ok: false, why: "approver identity (string) required" };
     // NFD + strip combining marks BEFORE skeleton/NFKC: "a\u0301gent"
     // NFKC-composes to "\u00e1gent" and the mark survives as a letter

@@ -7,7 +7,7 @@
 import { existsSync, realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { randomBytes } from "node:crypto";
-import { evaluate, evaluateShadow, redact, snapshotAction, snapshotDigest, snapshotDigestOf, parseActionJson, spendAmountOf, DEFAULT_POLICY, POLICY_KEYS, isMalformedAllowlistEntry, isPrivateHost, withScanDeadline, SCAN_BUDGET_MS } from "./policy.js";
+import { evaluate, evaluateShadow, redact, snapshotAction, snapshotDigest, snapshotDigestOf, parseActionJson, spendAmountOf, DEFAULT_POLICY, POLICY_KEYS, isMalformedAllowlistEntry, isPrivateHost, isDeniedAction, withScanDeadline, SCAN_BUDGET_MS } from "./policy.js";
 import { AuditLog } from "./audit.js";
 import { authenticateOnly } from "./t3.js";
 
@@ -139,7 +139,7 @@ export function createGate(opts = {}) {
   // injected now() is used as-is (tests drive it deterministically).
   const baseWall = Date.now(), baseMono = performance.now();
   const nowRaw = injectedNow ?? (() => baseWall + (performance.now() - baseMono));
-  const now = () => { const t = nowRaw(); return Number.isFinite(t) ? t : NaN; }; // Infinity clock must not prune caps away
+  const now = () => { try { const t = nowRaw(); return Number.isFinite(t) ? t : NaN; } catch { return NaN; } }; // Infinity/throwing clock must not prune caps away or throw through callers (round41)
   // Explicit 0 is honored (hold everything / any spend); garbage config
   // throws instead of silently disabling the cap it was meant to set.
   // maxActionsPerMinute is a count: fractional values throw rather than
@@ -246,6 +246,13 @@ export function createGate(opts = {}) {
         return { decision: "deny", reasons: ["clock returned non-finite time (fail-closed)"], codes: ["CLOCK_ERROR"] };
       }
       prune(t);
+      if (stampCount() >= perMin && isDeniedAction(rawAction, gateOpts.policy ?? DEFAULT_POLICY)) {
+        // Deny must not downgrade to an approvable velocity hold (round40).
+        try { await gateOpts.log.append({ agentDid: gateOpts.identity?.agentDid,
+          action: (() => { const a = snapshotAction(rawAction); return a && typeof a === "object" && !Array.isArray(a) ? a : { type: "unknown" }; })(),
+          decision: "deny", reasons: ["action is on the deny list (velocity cap also exceeded)"] }); } catch {}
+        return { decision: "deny", reasons: ["action is on the deny list (velocity cap also exceeded)"], codes: ["DENY_LIST", "VELOCITY_LIMIT"] };
+      }
       if (stampCount() >= perMin) {
         // Held actions are audit-logged on cap crossing; a flood beyond
         // that is counted, not logged per-hit (logging the flood would
@@ -365,18 +372,24 @@ export function createGate(opts = {}) {
     // budget forever).
     reserveSpend(action) {
       const t = now(); if (!Number.isFinite(t)) return { ok: false, id: null, amt: 0, why: "clock non-finite (fail-closed)" }; prune(t);
-      const amt = spendAmountOf(action);
+      // Round-41: snapshot ONCE like recordSpend (round40) — measuring
+      // the caller's mutable object let a getter reserve $1 and present
+      // $1000 to approval/executor. Execute returned `action`.
+      let snap; try { snap = snapshotAction(action); }
+      catch { return { ok: false, id: null, amt: Infinity, why: "action could not be snapshotted (fail-closed)" }; }
+      const amt = spendAmountOf(snap);
+      const bound = { action: snap, snapshotDigest: snapshotDigestOf(snap) };
       if (!(amt > 0) || !Number.isFinite(amt))
-        return { ok: amt === 0, id: null, amt, why: amt === 0 ? "no spend" : "spend amount unknown/non-USD (fail-closed)" };
+        return { ok: amt === 0, id: null, amt, why: amt === 0 ? "no spend" : "spend amount unknown/non-USD (fail-closed)", ...bound };
       const spent = totalSpent();
       if (spendCap != null && (spent + amt > spendCap || (amt > 0 && spent >= spendCap) || (amt > 0 && spent + amt <= spent)))
-        return { ok: false, id: null, amt, why: `spend cap: $${spent} (incl. pending) + $${amt} exceeds $${spendCap}/hour` };
+        return { ok: false, id: null, amt, why: `spend cap: $${spent} (incl. pending) + $${amt} exceeds $${spendCap}/hour`, ...bound };
       if (pendingSpends.size >= 10000)
-        return { ok: false, id: null, amt, why: "too many pending spend reservations (fail-closed)" };
+        return { ok: false, id: null, amt, why: "too many pending spend reservations (fail-closed)", ...bound };
       const id = "rsv-" + randomBytes(16).toString("hex");
       pendingSpends.set(id, { t, amt });
       pendingTotal += amt;
-      return { ok: true, id, amt };
+      return { ok: true, id, amt, ...bound };
     },
     commitSpend(id) {
       const t = now(); if (!Number.isFinite(t)) return { ok: false, why: "clock non-finite (fail-closed)" };
@@ -413,12 +426,17 @@ export function createGate(opts = {}) {
       // comparison and the running total's window accounting.
       const t = now();
       if (!Number.isFinite(t)) return { ok: false, overCap: true, actionsLastMinute: stampCount(), spendLastHourUsd: 0, velocitySuppressed };
-      const amt = spendAmountOf(action);
+      // round40: snapshot ONCE and hand back the frozen copy — measuring
+      // the caller's mutable object let a getter report $1 here and
+      // $1000 to the executor. Execute returned `action`, not the raw.
+      let snap; try { snap = snapshotAction(action); }
+      catch { return { ok: false, overCap: true, actionsLastMinute: stampCount(), spendLastHourUsd: totalSpent(), velocitySuppressed }; } // hostile Proxy: fail closed as value, never throw (round41)
+      const amt = spendAmountOf(snap);
       if (amt > 0 && Number.isFinite(amt)) recordSpendEntry(t, amt);
       prune(t);
       const total = totalSpent();
       const overCap = spendCap != null && total > spendCap;
-      return { ok: !overCap && Number.isFinite(amt), overCap, actionsLastMinute: stampCount(), spendLastHourUsd: total, velocitySuppressed };
+      return { ok: !overCap && Number.isFinite(amt), overCap, actionsLastMinute: stampCount(), spendLastHourUsd: total, velocitySuppressed, action: snap, snapshotDigest: snapshotDigestOf(snap) };
     },
     stats() {
       const t = now(); prune(t);
@@ -690,7 +708,14 @@ async function main() {
         batchSuppressed++; batchUnprinted++; worst = Math.max(worst, 3); continue;
       }
       batchBytes += egressBytesOf(snapshotAction(action), batchMaxEgress);
-      if (batchCount > batchMaxActions || batchBytes > batchMaxEgress) {
+      if ((batchCount > batchMaxActions || batchBytes > batchMaxEgress)
+          && isDeniedAction(action, cliPolicy ?? DEFAULT_POLICY)) {
+        // Deny must not downgrade to an approvable batch hold (round40).
+        try { const entry = await log.append({ agentDid: identity?.agentDid, action: snapshotAction(action),
+          decision: "deny", reasons: ["action is on the deny list (batch cap also exceeded)"] });
+          v = { decision: "deny", reasons: ["action is on the deny list (batch cap also exceeded)"], codes: ["DENY_LIST", "VELOCITY_LIMIT"], seq: entry.seq };
+        } catch { v = { decision: "deny", reasons: ["audit log unavailable (fail-closed)"], codes: ["AUDIT_UNAVAILABLE"] }; }
+      } else if (batchCount > batchMaxActions || batchBytes > batchMaxEgress) {
         batchSuppressed++;
         const reason = batchCount > batchMaxActions
           ? `batch velocity cap: ${batchMaxActions} actions/minute exceeded within this CLI batch (cross-process counters do not accumulate; use createGate for that)`
