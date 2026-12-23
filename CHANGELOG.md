@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased — round 43 hunters A/B/C
+- Revocation lineage: publish() bumps the issuing-store generation; superseded snapshots, merge-derived subsets, and pre-built gates no longer authorize. Serialized HMAC snapshots below the highest version seen under the same key in-process are refused as replays (versions monotonic per key).
+- Brand binding completed: merge unchanged-snapshot and createGate preservePolicySnapshot bind version+digest+hosts (getter flip to another issued snapshot refused); merge subsets no longer mint a fresh MAC (serialized subsets fail closed); AllowlistStore opts.key read once, blank/short env key is a config error; policy cache validation counts non-enumerable keys.
+- Audit: trailing blank/whitespace tail normalized under lock instead of bricking the chain on append; BOM single-entry append works; anchor sink handles complete-no-newline and BOM tails without concatenation/loss; checkpoint() verifies disk and refuses diverged/truncated chains; verify() single-pass; analytics cold path single verify; cross-entry shard scan capped; lock steal rechecks renamed lock mtime, release never deletes another holder's lock.
+- Alternating writers: suffix-only incremental adopt (verify added entries link to head) instead of full reload+verify per append.
+- CPU: redact DAG subtree memoization, periodic/low-diversity buffer guards in byte-table/numeric-carrier/bytesToTexts, scanPayload string cache, evaluateShadow shares one scan budget.
+- Amount: taxesAndFees/taxAndFees/feesAndTaxes compounds; prices x quantities parallel-array zip. Identity: ein/medicare/retinal/iris/palm/gait/keystroke/voter/green-card/military/swift-bic/aba/ifsc/bsb/clabe/upi fields. Paths: container sockets (docker/containerd/podman/crio), R/IPython/Octave/Julia/Sage history, Steam/Minecraft/Telegram/Signal/hub/linode/Jupyter/httpie/colima/Authy/Postman credential stores. Encodings: NATO phonetic and QWERTY keyboard-shift carriers.
+- Tests 539 -> 546 (test/dig-round43-20261223.test.js, 7 tests; round42 revocation expectation updated).
+
 ## Unreleased — round 42 hunters A/B/C
 - Brand binding: getter flip cannot borrow a legit snapshot brand for a forged snapshot (evaluate+merge); merge exact bare parent no longer widens to subdomain (tenant/public-suffix fragment narrowing kept); merge subset keeps version signal; HMAC key rotation invalidates allowlist cache; createGate preserves store brand.
 - Snapshot byte budget + shared big-string digest cache; scan budget kept 5000ms (halving broke benign-token budget test, reverted).

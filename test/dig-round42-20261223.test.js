@@ -27,10 +27,13 @@ test("r42 merge exact bare parent does not widen; tenant fragment still narrows"
  assert.equal(evaluate({type:"fetch",url:"https://foo.github.io/"},t).decision,"allow");
 });
 test("r42 merge subset keeps version; HMAC cache invalidates on key removal",()=>{
- const store=new AllowlistStore(["good.example.com"],0); const old=store.current(); store.publish([],{expectedVersion:0});
+ const store=new AllowlistStore(["good.example.com"],0); const old=store.current();
  const merged=mergePolicies({allowedHosts:old},{allowedHosts:["good.example.com","other.example.com"]});
  const v=evaluate({type:"fetch",url:"https://good.example.com/"},merged);
  assert.equal(v.allowlistVersion,0);
+ store.publish([],{expectedVersion:0}); // round43: publish revokes superseded snapshot+derived subset
+ assert.notEqual(evaluate({type:"fetch",url:"https://good.example.com/"},merged).decision,"allow");
+ assert.notEqual(evaluate({type:"fetch",url:"https://good.example.com/"},{...DEFAULT_POLICY,allowedHosts:old}).decision,"allow");
  process.env.GATEKEEPER_ALLOWLIST_HMAC_KEY="r42-test-key-0123456789abcdef";
  const keyed=new AllowlistStore(["good.example.com"],3);
  const copy=JSON.parse(JSON.stringify(keyed.current()));

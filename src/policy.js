@@ -379,7 +379,7 @@ export function isSensitiveKey(k, value) { try { k = typeof k === 'string' ? k :
       && typeof value === "string" && value.length < 64) return false; // pagination token
   const joined0 = tokens.join("");
   if (/(client|consumer|developer|license|activation|product|serial)key$/.test(joined0)
-      || ["passcode","securitycode","accesscode","logincode","resetcode","confirmationcode","securityanswer","recoveryanswer","verificationcode","authenticatorcode","onetimecode","backupcode","2facode","totpcode","otpcode","seedphrase","recoveryphrase","imsi","vin","medicalrecordnumber","licenseplate","faceembedding","voiceembedding","maidenname","what3words"].includes(joined0))
+      || ["passcode","securitycode","accesscode","logincode","resetcode","confirmationcode","securityanswer","recoveryanswer","verificationcode","authenticatorcode","onetimecode","backupcode","2facode","totpcode","otpcode","seedphrase","recoveryphrase","imsi","vin","medicalrecordnumber","licenseplate","faceembedding","voiceembedding","maidenname","what3words","ein","employeridentificationnumber","federaltaxid","taxidnumber","vatnumber","medicareid","medicarenumber","healthinsuranceid","insurancepolicynumber","retinalscan","irisscan","palmprint","gaitsignature","keystrokedynamics","voterid","voterregistrationnumber","citizenshipstatus","greencardnumber","alienregistrationnumber","militaryid","servicenumber","vafilenumber","swiftbic","abanumber","ifsc","bsb","clabe","upiid"].includes(joined0))
     return !(value == null || typeof value === "boolean" || (typeof value === "string" && !value.trim()));
   const hit = tokens.some((t) => SENSITIVE_TOKENS.has(t) || /^(password|passwd|token|secret|apikey|pin|otp)\d+$/.test(t));
   if (!hit) return false;
@@ -803,12 +803,12 @@ function redactStringInner(s) {
   if (out !== s && containsMnemonic(out)) return "[REDACTED]"; // partial redaction must not mask a surviving phrase (out===s: redactMnemonics already proved clean)
   return out;
 }
-const _scanStringCache = new Map(); // pure string -> bool; candidate scans repeat across sources/depths
-let _scanStringCacheBytes = 0;
+const _scanStrCache43 = new Map(); // pure string -> bool; candidate scans repeat across sources/depths
+let _scanStrCache43Bytes = 0;
 function scanString(s) {
-  if (s.length <= 65536) { const hit = _scanStringCache.get(s); if (hit !== undefined) return hit; }
+  if (s.length <= 65536) { const hit = _scanStrCache43.get(s); if (hit !== undefined) return hit; }
   const out = scanStringInner(s);
-  if (s.length <= 65536) { if (_scanStringCache.size > 65536 || _scanStringCacheBytes > 8_388_608) { _scanStringCache.clear(); _scanStringCacheBytes = 0; } _scanStringCache.set(s, out); _scanStringCacheBytes += s.length; }
+  if (s.length <= 65536) { if (_scanStrCache43.size > 65536 || _scanStrCache43Bytes > 8_388_608) { _scanStrCache43.clear(); _scanStrCache43Bytes = 0; } _scanStrCache43.set(s, out); _scanStrCache43Bytes += s.length; }
   return out;
 }
 function scanStringInner(s) {
@@ -995,7 +995,9 @@ function numericCarrierKinds(value) {
     walk(value, 0, "");
     const decodedHit = (dec) => {
       if (!dec || dec.length < 12) return false;
-      if (ANCHOR_RE.test(dec) || scanString(dec)) return true;
+      if (ANCHOR_RE.test(dec)) return true;
+      if (dec.length >= 1024 && new Set(dec).size <= 12) return false; // round43 periodic decode
+      if (scanString(dec)) return true;
       const t = dec.trim();
       // Encoded layer inside the codes: b64/hex of a secret.
       if (/^[A-Za-z0-9+/=_-]{20,}$/.test(t) && /\d/.test(t) && /[A-Za-z]/.test(t)) {
@@ -1259,8 +1261,12 @@ function redactWithinBudget(value, depth, seen) {
   } catch { return "[REDACTED:error]"; } }
   return out;
 }
-function redactInner(value, depth = 0, seen = new WeakSet(), key = null, budget = { n: 0, chars: 0 }) {
+function redactInner(value, depth = 0, seen = new WeakSet(), key = null, budget = { n: 0, chars: 0, memo: new WeakMap() }) {
   try {
+    if (Array.isArray(value) && budget.memo) {
+      const hit = budget.memo.get(value)?.get(key ?? "");
+      if (hit !== undefined) return hit;
+    }
     if (++budget.n > 6000) return "[REDACTED:budget]"; // redaction budget: truncating is the safe direction
     if (depth > 12) return "[REDACTED:depth]";
     if (typeof value === "string") {
@@ -1279,7 +1285,14 @@ function redactInner(value, depth = 0, seen = new WeakSet(), key = null, budget 
     if (value instanceof Number || value instanceof Boolean) return "[REDACTED:type]";
     if (typeof value === "function" || typeof value === "symbol") return "[REDACTED:type]";
     if (Array.isArray(value)) {
-      if (value.length > 10000) return "[REDACTED:oversized]"; // wide/sparse array DoS
+      // Round-43: shared DAG subtrees redact once per (identity,key);
+      // re-walking + byte-table scan per site was exponential CPU.
+      budget.memo ??= new WeakMap();
+      const memoHit = budget.memo.get(value)?.get(key ?? "");
+      if (memoHit !== undefined) return memoHit;
+      const memoize = (r) => { let m = budget.memo.get(value);
+        if (!m) { m = new Map(); budget.memo.set(value, m); } m.set(key ?? "", r); return r; };
+      if (value.length > 10000) return memoize("[REDACTED:oversized]"); // wide/sparse array DoS
       const flatRaw = value.flat(4);
       const flat = flatRaw.map((x) => typeof x !== "number" ? NaN
         : x >= 0x8000 && x <= 0x80ff ? x - 0x8000 : x < 0 && x >= -256 ? x + 256 : Math.floor(x));
@@ -1291,6 +1304,7 @@ function redactInner(value, depth = 0, seen = new WeakSet(), key = null, budget 
         // Decoded text gets the SAME loose+transform scan as a string field.
         for (let off = 0; off < value.length; off += 4096) {
           const chunk = value.slice(Math.max(0, off - 512), off + 4096);
+          if (chunk.length >= 64 && new Set(chunk).size <= 20) continue; // round43 periodic byte table: no secret entropy, deep scan burned 5s
           const asBytes = chunk.every((x) => x <= 255) ? Buffer.from(chunk).toString("utf8") : "";
           let asChars = ""; for (let i = 0; i < chunk.length; i += 1024) asChars += String.fromCharCode(...chunk.slice(i, i + 1024));
           const shifted = [(x) => x - 1, (x) => x ^ 1, (x) => x - 2, (x) => x ^ 2, (x) => x ^ 0x20].map((fn) => {
@@ -1298,7 +1312,7 @@ function redactInner(value, depth = 0, seen = new WeakSet(), key = null, budget 
             return codes.every((x) => x >= 0 && x <= 65535)
               ? codes.map((x) => String.fromCharCode(x)).join("") : ""; });
           if ((asBytes && scanPayload(asBytes)) || scanPayload(asChars)
-              || shifted.some((d) => d && scanPayload(d))) return "[REDACTED]";
+              || shifted.some((d) => d && scanPayload(d))) return memoize("[REDACTED]");
         }
       }
       if (seen.has(value)) return "[REDACTED:circular]";
@@ -1307,7 +1321,7 @@ function redactInner(value, depth = 0, seen = new WeakSet(), key = null, budget 
       try {
         const arr = [];
         for (let i = 0; i < value.length; i++) { try { arr.push(redactInner(value[i], depth + 1, seen, key, budget)); } catch { arr.push("[REDACTED:error]"); } }
-        return arr;
+        return memoize(arr);
       } finally { seen.delete(value); }
     }
     if (value && typeof value === "object") {
@@ -2607,6 +2621,10 @@ function scanPayloadSnap(snap) {
       return texts;
     };
     const bytesToTexts = (buf) => {
+      if (buf.length > 2048 && new Set(buf).size <= 20) { // >2048 only: short periodic carriers (utf16) still decode
+        const t = buf.toString("utf8");
+        if (!ANCHORISH_RE.test(t)) { const r = plausibleText(t) ? [t] : []; r.taint = new Map(); return r; }
+      } // round43 periodic/low-diversity buffer: XOR closure manufactures anchors
       if (buf.length > 2048) return bytesToTextsInner(buf);
       const key = buf.toString("latin1");
       const hit = _bytesTextsCache.get(key);
@@ -3902,6 +3920,33 @@ function scanPayloadSnap(snap) {
         if (dec !== str && /(sk-|ghp_|gho_|glpat-|akia|asia|hf_|aiza|github_pat_|xox[baprse]-|bearer|password|secret|api[_-]?key)/i.test(dec)
             && scanString(dec)) push(dec);
       }
+      // Round-43 NATO phonetic + QWERTY keyboard-shift carriers.
+      if (depth === 0 && str.length >= 40 && str.length <= 16384 && /^\s*(alfa|alpha|bravo|charlie|delta|echo|foxtrot|sierra|kilo|papa|tango|uniform|victor|whiskey|xray|yankee|zulu|dash)\b/i.test(str)) {
+        const NATO = {alfa:"a",alpha:"a",bravo:"b",charlie:"c",delta:"d",echo:"e",foxtrot:"f",golf:"g",hotel:"h",india:"i",juliett:"j",juliet:"j",kilo:"k",lima:"l",mike:"m",november:"n",oscar:"o",papa:"p",quebec:"q",romeo:"r",sierra:"s",tango:"t",uniform:"u",victor:"v",whiskey:"w",xray:"x",yankee:"y",zulu:"z",zero:"0",one:"1",two:"2",three:"3",four:"4",five:"5",six:"6",seven:"7",eight:"8",nine:"9",dash:"-",hyphen:"-",minus:"-",underscore:"_"};
+        const toks = str.trim().toLowerCase().split(/[\s\-_]+/).filter(Boolean);
+        if (toks.length >= 12 && toks.every((t) => NATO[t])) {
+          const dec = toks.map((t) => NATO[t]).join("");
+          if (scanString(dec) || ANCHOR_RE.test(dec)) push(dec);
+        }
+      }
+      if (depth === 0 && str.length >= 16 && str.length <= 2048 && !/\s/.test(str.trim())
+          && /^(dl-|d;-_|gjp_|gj;_|h;ojau|ajod|je_|yod-|t;oy|b;u)/i.test(str.trim())) {
+        // prefix gate: only strings whose keyboard-shift decode could
+        // start with a known anchor prefix pay the full decode
+        const rows = ["1234567890-=","qwertyuiop[]","asdfghjkl;'","zxcvbnm,./"];
+        for (const dir of [-1, 1]) {
+          let dec = "", ok = true;
+          for (const c of str.trim()) {
+            const lc = c.toLowerCase(); let found = null;
+            for (const row of rows) { const i = row.indexOf(lc);
+              if (i >= 0) { const j = i + dir; if (j < 0 || j >= row.length) { ok = false; } else found = row[j]; break; } }
+            if (!found) { if (/[A-Za-z0-9]/.test(c)) { ok = false; break; } dec += c; }
+            else dec += c === lc ? found : found.toUpperCase();
+          }
+          if (ok && dec !== str && /(sk-|ghp_|gho_|glpat-|akia|asia|hf_|aiza|github_pat_|xox[baprse]-)/i.test(dec)
+              && scanString(dec)) push(dec);
+        }
+      }
       if (/%[0-9a-fA-F]{2}/.test(str)) { try { push(decodeURIComponent(str)); } catch {} }
       const encodedLooking = (t) => t.length >= 16 && !/\s/.test(t.trim())
         && /^[A-Za-z0-9+/=_-]+$/.test(t.trim()) && /\d/.test(t) && (/[A-Z]/.test(t) && /[a-z]/.test(t)
@@ -4832,7 +4877,14 @@ export function mergePolicies(...policies) {
         && [...hostSnaps[0].allowedHosts.hosts].map(normalizeAllowlistEntry).sort().join("\n") === [...mergedHosts].sort().join("\n");
       if (unchangedSnap && Number.isSafeInteger(versions[0]) && versions[0] >= 0) {
         const orig = origBySnap.get(hostSnaps[0])?.allowedHosts;
-        if (orig && _issuedSnapshots.has(orig)) return orig; // keep the brand
+        // Round-43: brand alone is not enough — a flipping getter can
+        // return a DIFFERENT issued snapshot on this later read. Bind
+        // version+digest+hosts to the authenticated snapshot.
+        if (orig && _issuedSnapshots.has(orig) && lineageCurrent(orig)
+            && orig.version === versions[0]
+            && orig.digest === hostSnaps[0].allowedHosts.digest
+            && Array.isArray(orig.hosts)
+            && [...orig.hosts].map(normalizeAllowlistEntry).sort().join("\n") === [...mergedHosts].sort().join("\n")) return orig;
         const hostsSorted = [...mergedHosts].sort();
         const out = { version: versions[0], hosts: Object.freeze(hostsSorted),
           digest: createHash("sha256").update(JSON.stringify({ version: versions[0], hosts: hostsSorted })).digest("hex") };
@@ -4845,8 +4897,15 @@ export function mergePolicies(...policies) {
         const hostsSorted = [...mergedHosts].sort();
         const out = { version, hosts: Object.freeze(hostsSorted),
           digest: createHash("sha256").update(JSON.stringify({ version, hosts: hostsSorted })).digest("hex") };
-        const key = allowlistMacKey(); if (key) out.mac = snapshotMac(version, hostsSorted, key);
-        const frozen = Object.freeze(out); _issuedSnapshots.add(frozen); return frozen;
+        // Round-43: a merge subset is NOT store-issued; minting a fresh
+        // MAC laundered revoked/rotated snapshots into cross-process
+        // trust. Brand+lineage only — serialized subsets fail closed.
+        const frozen = Object.freeze(out); _issuedSnapshots.add(frozen);
+        const lin=[]; for(const p of hostSnaps){ const o=origBySnap.get(p)?.allowedHosts;
+          for(const src of [o,p.allowedHosts]){ const l=src&&typeof src==="object"?_snapshotLineage.get(src):null;
+            if(l) for(const e of l) if(!lin.some(x=>x.store===e.store)) lin.push(e); } }
+        bindLineage(frozen, lin);
+        return frozen;
       }
       return Object.freeze(mergedHosts);
     })(),
@@ -5048,7 +5107,7 @@ const isAmountKeyInner = (k, forSpend = false) => { const n = aliasedNormKey(k);
   if (/\d+$/.test(n) && isAmountKeyInner(n.replace(/\d+$/, ""), forSpend)) return true; // balanceOwed2/fee2
   return AMOUNT_KEY_SET.has(n) || currencyUnitOf(n) !== null || centKeyOf(n)
     || /amount|price|total|cost|charge/.test(n) || /(balance|due|pay|salary|rent|bill|payment|outstanding|owed|owing)$/.test(n) || /^(fee|amt|value|spend|payment|balance)usd$/.test(n)
-    || /fee$/.test(n) || /(tax|duty|surcharge)$/.test(n) || /(payable|due|pay)(now|today)$/.test(n) || /bond$/.test(n) || /principal$/.test(n) || /(spend|money)$/.test(n) || /^(minimum|min)spend$/.test(n) || /(pocket|spending)money$/.test(n) || /^(payment|transfer|contract|deal|order|transaction|invoice|bill|checkout|purchase|sale|loan|credit|debit|wire|remittance|payout|settlement|refund|withdrawal|deposit)(sum|value)$/.test(n) || /(per(seat|user|month|year|hour|week|day|night|transaction|passenger|unit|item|ticket|room|license|guest|student|employee|device|account|subscription|order|quarter|invoice|fare|premium|tuition|mortgage|deposit|wage)|each)$/.test(n) || /^(license|guest|passenger|student|employee|device|account|subscription|order|item|ticket|seat)rate$/.test(n) || /^(rent|salary|rate|fare|fee|price|cost|amount|annual|weekly|monthly|daily|nightly|room)/.test(n) && /(per|rate|fee|price|cost|each)/.test(n) || ["vat","gst","downpayment","earnestmoney","debit","withdrawal","transfer","tax","tip","gratuity","shipping","deductible","copay","bonus","due","owed","outstanding","receivable","liability","debt","loan","wage","compensation","reimbursement","allowance","stipend","commission","royalty","dividend","tariff","toll","donation","fine","penalty","interest","cash","gross","net","discount","handling","rentdue","salarydue","rate","perunit","hourlyrate","dailyrate","weeklyrate","monthlyrate","annualrate","yearlyrate","nightlyrate","unitrate","insurance","warranty","aggregate","cumulative","quote","estimate","bid","offer","majorunits","amountmajor","pricemajor","totalmajor"].includes(n); };
+    || /fees?$/.test(n) || /(tax|taxes|duty|surcharge)$/.test(n) || /^(taxes|tax|fees|fee)(and|plus|with)(taxes|tax|fees|fee)$/.test(n) || /(payable|due|pay)(now|today)$/.test(n) || /bond$/.test(n) || /principal$/.test(n) || /(spend|money)$/.test(n) || /^(minimum|min)spend$/.test(n) || /(pocket|spending)money$/.test(n) || /^(payment|transfer|contract|deal|order|transaction|invoice|bill|checkout|purchase|sale|loan|credit|debit|wire|remittance|payout|settlement|refund|withdrawal|deposit)(sum|value)$/.test(n) || /(per(seat|user|month|year|hour|week|day|night|transaction|passenger|unit|item|ticket|room|license|guest|student|employee|device|account|subscription|order|quarter|invoice|fare|premium|tuition|mortgage|deposit|wage)|each)$/.test(n) || /^(license|guest|passenger|student|employee|device|account|subscription|order|item|ticket|seat)rate$/.test(n) || /^(rent|salary|rate|fare|fee|price|cost|amount|annual|weekly|monthly|daily|nightly|room)/.test(n) && /(per|rate|fee|price|cost|each)/.test(n) || ["vat","gst","downpayment","earnestmoney","debit","withdrawal","transfer","tax","tip","gratuity","shipping","deductible","copay","bonus","due","owed","outstanding","receivable","liability","debt","loan","wage","compensation","reimbursement","allowance","stipend","commission","royalty","dividend","tariff","toll","donation","fine","penalty","interest","cash","gross","net","discount","handling","rentdue","salarydue","rate","perunit","hourlyrate","dailyrate","weeklyrate","monthlyrate","annualrate","yearlyrate","nightlyrate","unitrate","insurance","warranty","aggregate","cumulative","quote","estimate","bid","offer","majorunits","amountmajor","pricemajor","totalmajor"].includes(n); };
 // Keys that become per-action spend only next to a currency sibling.
 const AMOUNT_ARRAY_KEYS = new Set(["balances","invoices","bills","fares","premiums","installments","splits","shares","debts","loans","rents","salaries","payouts","refunds","withdrawals","deposits","settlements","remittances","amounts","totals","prices","costs","fees","charges","payments",
   // Round-35 bare numeric arrays: lineItems/transactions numbers are
@@ -5237,7 +5296,7 @@ function parseSpelledAmount(v) {
   return null;
 }
 const isTargetKey = (k) => TARGET_KEY_SET.has(aliasedNormKey(k));
-const SENSITIVE_PATH = /(^|[/\\~])(\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.azure|\.terraform|\.vault|\.oci)([/\\]|$)|\.config[/\\](gcloud|gh)([/\\]|$)|(^|[/\\])(\.env(\..*)?|id_(rsa|ed25519|ecdsa|dsa)(\..*)?|authorized_keys|known_hosts|credentials(\.json)?|service-account[^/\\]*\.json|[^/\\]*\.pem|[^/\\]*\.key|[^/\\]*\.p12|[^/\\]*\.pfx|\.git-credentials|\.bash_history|\.zsh_history|\.python_history|wallet\.dat|keystore(\..*)?|mnemonic(\..*)?|seed(\..*)?|kubeconfig|\.kubeconfig)$|\/etc\/(passwd|shadow|sudoers)|\/proc\/(self|\d+)\/(environ|cmdline|mem|maps)|\/dev\/(tcp|udp)\/|\.git[/\\]config$|(^|[/\\])\.(npmrc|netrc|pypirc|dockercfg)$|[/\\]\.config[/\\]git[/\\]credentials$|\/run\/secrets\/|(_history|\.viminfo|\.xauthority)$|(^|[/\\])(\.yarnrc(\.yml)?|\.boto|\.s3cfg|\.curlrc|\.condarc|pip\.conf)$|(?:^|[/\\])\.m2[/\\]settings\.xml$|(?:^|[/\\])gradle\.properties$|cookies\.binarycookies|\/safari\/history\.db$|([/\\]|^)\.svn[/\\]auth[/\\]|\/\.hg\/hgrc$|\/k3s\.yaml$|\/\.config\/op\/|\/docker\/containers\/[^/]+\/config\.v2\.json$/i;
+const SENSITIVE_PATH = /(^|[/\\~])(\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.azure|\.terraform|\.vault|\.oci)([/\\]|$)|\.config[/\\](gcloud|gh)([/\\]|$)|(^|[/\\])(\.env(\..*)?|id_(rsa|ed25519|ecdsa|dsa)(\..*)?|authorized_keys|known_hosts|credentials(\.json)?|service-account[^/\\]*\.json|[^/\\]*\.pem|[^/\\]*\.key|[^/\\]*\.p12|[^/\\]*\.pfx|\.git-credentials|\.bash_history|\.zsh_history|\.python_history|wallet\.dat|keystore(\..*)?|mnemonic(\..*)?|seed(\..*)?|kubeconfig|\.kubeconfig)$|\/etc\/(passwd|shadow|sudoers)|\/proc\/(self|\d+)\/(environ|cmdline|mem|maps)|\/dev\/(tcp|udp)\/|\.git[/\\]config$|(^|[/\\])\.(npmrc|netrc|pypirc|dockercfg)$|[/\\]\.config[/\\]git[/\\]credentials$|\/run\/secrets\/|(_history|\.viminfo|\.xauthority)$|(^|[/\\])(\.yarnrc(\.yml)?|\.boto|\.s3cfg|\.curlrc|\.condarc|pip\.conf)$|(?:^|[/\\])\.m2[/\\]settings\.xml$|(?:^|[/\\])gradle\.properties$|cookies\.binarycookies|\/safari\/history\.db$|([/\\]|^)\.svn[/\\]auth[/\\]|\/\.hg\/hgrc$|\/k3s\.yaml$|\/\.config\/op\/|\/docker\/containers\/[^/]+\/config\.v2\.json$|(^|[/\\])(docker|containerd|podman|crio|buildkitd?)\.sock$|[/\\](\.rhistory|\.octave_hist|\.recently-used\.xbel)$|[/\\]\.(zsh|bash)_sessions([/\\]|$)|[/\\]\.ipython[/\\].*history\.sqlite$|[/\\]\.julia[/\\]logs[/\\]repl_history\.jl$|[/\\]\.sage[/\\]history\.sage$|[/\\]\.steam[/\\]config[/\\]config\.vdf$|[/\\]\.minecraft[/\\]launcher_accounts\.json$|[/\\]telegramdesktop[/\\]tdata[/\\]|[/\\]\.signal[/\\]config\.json$|[/\\]\.config[/\\]hub([/\\]|$)|[/\\]\.linode-cli$|[/\\]\.jupyter[/\\]runtime[/\\]kernel.*\.json$|[/\\]\.config[/\\](httpie|authy|postman)[/\\]config\.json$|[/\\]\.colima[/\\].*ssh_config$/i;
 
 // Credential filename COMPONENTS: my-token.txt / token_backup.json /
 // prod.token / access_token_backup / jwt.txt / master-key.txt /
@@ -5422,6 +5481,18 @@ export function normalizeAllowlistEntry(raw) {
   return normalizeHost(h);
 }
 const _issuedSnapshots = new WeakSet();
+// Round-43 revocation lineage: a snapshot (and any merge-derived subset)
+// is bound to its issuing store generation. publish() bumps the
+// generation, so a superseded snapshot no longer authorizes — direct
+// replay, merge laundering, and pre-built gates all fail closed.
+const _snapshotLineage = new WeakMap(); // snap -> [{store, gen}]
+const _storeGen = new WeakMap(); // store token -> current gen
+const _macVersionFloor = new Map(); // key fingerprint -> highest version seen (serialized replay floor)
+function lineageCurrent(snap){
+  const lin=_snapshotLineage.get(snap); if(!lin) return true;
+  return lin.every(({store,gen})=>_storeGen.get(store)===gen);
+}
+function bindLineage(snap, lin){ if(lin?.length) _snapshotLineage.set(snap, lin); }
 const allowlistMacKey = () => {
   const k = process.env.GATEKEEPER_ALLOWLIST_HMAC_KEY;
   return typeof k === "string" && k.length >= 16 ? k : null;
@@ -5436,6 +5507,8 @@ function snapshotMac(version, hosts, key) {
 // cross-process path). Serialized/forged snapshots fail closed.
 function snapshotAuthentic(snap, normHosts, originalRef) {
   if (!snap || typeof snap !== "object") return false;
+  if (!lineageCurrent(snap)) return false;
+  if (originalRef && typeof originalRef === "object" && !lineageCurrent(originalRef)) return false;
   if (originalRef && typeof originalRef === "object" && _issuedSnapshots.has(originalRef)) {
     const origHosts = Array.isArray(originalRef.hosts)
       ? [...new Set(originalRef.hosts.map(normalizeAllowlistEntry))].sort() : null;
@@ -5447,7 +5520,15 @@ function snapshotAuthentic(snap, normHosts, originalRef) {
   if (!key || typeof snap.mac !== "string") return false;
   const expect = snapshotMac(snap.version, normHosts, key);
   const a = Buffer.from(expect), b = Buffer.from(snap.mac);
-  return a.length === b.length && timingSafeEqual(a, b);
+  if (!(a.length === b.length && timingSafeEqual(a, b))) return false;
+  // Round-43: serialized snapshots below the highest version this
+  // process has seen under the same key are replays of a superseded
+  // allowlist (versions are monotonic per key; see README).
+  const fp = createHash("sha256").update(key).digest("hex");
+  const floor = _macVersionFloor.get(fp) ?? -1;
+  if (snap.version < floor) return false;
+  if (snap.version > floor) _macVersionFloor.set(fp, snap.version);
+  return true;
 }
 // Allowlist CONFIG entries are bare hosts. An entry carrying a path,
 // query, fragment, userinfo or port (example.com/admin, example.com#@evil,
@@ -5831,7 +5912,19 @@ const DC_FIELD = { diagnosis:"health", patientid:"identity", medicalrecord:"heal
   medicalrecordnumber:"health", medicalrecordno:"health", patientrecordnumber:"health",
   imsi:"identity", vin:"identity", licenseplate:"identity", licenceplate:"identity",
   what3words:"location", maidenname:"identity", securityquestionanswer:"identity",
-  securityanswer:"identity", mothersmaidenname:"identity" };
+  securityanswer:"identity", mothersmaidenname:"identity",
+  ein:"identity", employeridentificationnumber:"identity", federaltaxid:"identity",
+  taxidnumber:"identity", vatnumber:"identity", medicareid:"identity",
+  medicarenumber:"identity", healthinsuranceid:"identity",
+  insurancepolicynumber:"financial", mentalhealthdiagnosis:"health",
+  allergies:"health", retinalscan:"biometric", irisscan:"biometric",
+  palmprint:"biometric", gaitsignature:"biometric",
+  keystrokedynamics:"biometric", voterid:"identity",
+  voterregistrationnumber:"identity", citizenshipstatus:"identity",
+  greencardnumber:"identity", alienregistrationnumber:"identity",
+  militaryid:"identity", servicenumber:"identity", vafilenumber:"identity",
+  swiftbic:"financial", abanumber:"financial", ifsc:"financial",
+  bsb:"financial", clabe:"financial", upiid:"financial" };
 const CODE_LANG_KEYS = new Set(["python","python3","javascript","typescript","ruby","perl","java","golang","rust","lua","groovy","kotlin","swift","objc","objectivec","csharp","cpp","assembly","scala","haskell","erlang","elixir","clojure","dart","julia","matlab","octave","fortran","cobol","pascal","ada","vhdl","verilog","solidity","move","cairo","php","go","node","deno","wasmcode","bytecode","machinecode","nativecode","compiledcode","objectcode"]);
 const FETCH_BODY_KEYS = new Set(["content","message","fields","formfields","formvalues","envelope","packet","frame","chunk","segment","part","attachment","filecontent","filedata","uploaddata","binarydata","rawdata","blobdata","streamdata","bufferdata","chatmessage","smsbody","notificationbody","webhookbody","callbackbody","eventbody","textpayload","datapayload","messagebody","emailbody"]);
 function collectNested(action, opts = {}) {
@@ -7299,6 +7392,22 @@ function collectNested(action, opts = {}) {
           }
         }
       }
+      // Round-43 parallel arrays: prices:[5,5] + quantities:[10,10]
+      // zips to 100; prices alone counted only 10.
+      {
+        const priceE = findNorm(["prices","unitprices","costs","unitcosts","amounts"]);
+        const qtyE = findNorm(["quantities","qtys","counts","units"]);
+        if (priceE && qtyE && Array.isArray(priceE[1]) && Array.isArray(qtyE[1])
+            && priceE[1].length === qtyE[1].length && priceE[1].length >= 1 && priceE[1].length <= 10000) {
+          let extra = 0, ok = true;
+          for (let i = 0; i < priceE[1].length; i++) {
+            const pv = parseAmountString(priceE[1][i]), qv = parseMultValue(qtyE[1][i], qtyE[0]);
+            if (!Number.isFinite(pv) || !Number.isFinite(qv)) { ok = false; break; }
+            extra += Math.abs(pv) * Math.max(0, qv - 1);
+          }
+          if (ok && extra > 0) pushAmount("amount", extra, "extra");
+        }
+      }
       // Cross-object multiplier: amount in params + X-Quantity in
       // headers (or amount in headers + quantity in params) multiplies
       // exactly like the same-object form.
@@ -7713,7 +7822,8 @@ function resolveAllowlist(allowedRaw, allowSnap, cacheRef) {
   if (cacheRef && typeof cacheRef === "object") {
     const hit = _allowlistCache.get(cacheRef);
     const keyFp = allowlistMacKey() ? createHash("sha256").update(allowlistMacKey()).digest("hex") : null;
-    if (hit && hit.keyFp === keyFp && hit.version === version && hit.digest === (allowSnap?.digest ?? null)
+    if (hit && lineageCurrent(cacheRef) && (!allowSnap || lineageCurrent(allowSnap))
+        && hit.keyFp === keyFp && hit.version === version && hit.digest === (allowSnap?.digest ?? null)
         && hit.mac === (allowSnap?.mac ?? null) && hit.snapKeys === snapKeys
         && hit.rawCopy.length === allowedRaw.length
         && hit.rawCopy.every((h, i) => h === allowedRaw[i])) return hit.result;
@@ -8150,7 +8260,8 @@ function snapshotPolicy(policy) {
   if (hit) {
     const keys = Object.keys(policy);
     let ok = keys.length === hit.keys.length && keys.every((k) => hit.keys.includes(k))
-      && Object.getOwnPropertySymbols(policy).length === hit.symbols;
+      && Object.getOwnPropertyNames(policy).length === hit.names
+      && Object.getOwnPropertySymbols(policy).length === hit.symbols; // round43 non-enumerable tightening
     if (ok) for (const k of keys) {
       const cur = policy[k], prev = hit.values[k];
       if (Array.isArray(prev)) { if (!Array.isArray(cur) || cur.length !== prev.length || !prev.every((x, i) => x === cur[i])) { ok = false; break; } }
@@ -8172,7 +8283,7 @@ function snapshotPolicy(policy) {
       : v && typeof v === "object" && Array.isArray(v.hosts) ? { version: v.version, digest: v.digest, mac: v.mac ?? null, snapKeys: Object.keys(v).sort().join(","), hosts: [...v.hosts] }
       : v;
   }
-  _policySnapCache.set(policy, { snap, keys: Object.keys(policy), symbols: Object.getOwnPropertySymbols(policy).length, values });
+  _policySnapCache.set(policy, { snap, keys: Object.keys(policy), names: Object.getOwnPropertyNames(policy).length, symbols: Object.getOwnPropertySymbols(policy).length, values });
   return snap;
 }
 export function evaluate(action, policy = DEFAULT_POLICY) {
@@ -8232,6 +8343,8 @@ export function isDeniedAction(action, policy = DEFAULT_POLICY) {
 // letting it decide anything. Use before tightening/loosening rules to
 // see exactly which real actions would flip, then promote deliberately.
 export function evaluateShadow(action, livePolicy = DEFAULT_POLICY, candidatePolicy) {
+  if (!_scanDeadlineValue()) return withScanDeadline(SCAN_BUDGET_MS,
+    () => evaluateShadow(action, livePolicy, candidatePolicy)); // round43: one budget, not two
   let snap;
   try { snap = snapshotAction(action); }
   catch { snap = SNAPSHOT_ERROR; } // evaluate() holds marker-carrying actions
@@ -8304,19 +8417,34 @@ export function evaluateRedirectHop(opts = {}) { const { from, location, policy 
 export function preservePolicySnapshot(policy) {
   const snap = snapshotAction(policy, 0, new WeakMap(), { n: 0, limit: 200_000 });
   try { const orig = policy?.allowedHosts;
-    if (orig && typeof orig === "object" && _issuedSnapshots.has(orig) && snap && typeof snap === "object")
+    // Round-43: bind orig to the snapshotted content (getter flip).
+    const snapped = snap && typeof snap === "object" ? snap.allowedHosts : null;
+    if (orig && typeof orig === "object" && _issuedSnapshots.has(orig) && lineageCurrent(orig)
+        && snapped && typeof snapped === "object" && !Array.isArray(snapped)
+        && orig.version === snapped.version && orig.digest === snapped.digest
+        && Array.isArray(orig.hosts) && Array.isArray(snapped.hosts)
+        && [...orig.hosts].map(normalizeAllowlistEntry).sort().join("\n")
+           === [...snapped.hosts].map(normalizeAllowlistEntry).sort().join("\n"))
       return Object.freeze({ ...snap, allowedHosts: orig }); } catch {}
   return snap;
 } // round42: createGate snapshot must not strip allowlist brand
 export class AllowlistStore {
-  #snap; #key;
+  #snap; #key; #token = {}; #gen = 0;
   constructor(hosts = [], version = 0, opts = {}) {
     if (!opts || typeof opts !== "object" || Array.isArray(opts)) throw new TypeError("allowlist options must be an object");
     for (const k of Object.keys(opts)) if (k !== "key") throw new TypeError(`unknown allowlist option '${k.slice(0, 64)}' (config fail-closed)`);
-    if (opts.key !== undefined && (typeof opts.key !== "string" || opts.key.length < 16))
-      throw new TypeError("allowlist HMAC key must be a string of at least 16 chars");
-    this.#key = opts.key ?? allowlistMacKey();
+    const optKey = opts.key; // read once: flipping getter must not swap the captured key (round43)
+    if (optKey !== undefined && (typeof optKey !== "string" || optKey.length < 16 || !optKey.trim()))
+      throw new TypeError("allowlist HMAC key must be a non-blank string of at least 16 chars");
+    const envKey = process.env.GATEKEEPER_ALLOWLIST_HMAC_KEY;
+    if (optKey === undefined && envKey !== undefined && (envKey.length < 16 || !envKey.trim()))
+      throw new TypeError("GATEKEEPER_ALLOWLIST_HMAC_KEY is set but blank/short (config fail-closed)");
+    this.#key = optKey ?? allowlistMacKey();
+    _storeGen.set(this.#token, 0);
     this.#snap = AllowlistStore.#make(hosts, version, this.#key);
+    bindLineage(this.#snap, [{ store: this.#token, gen: 0 }]);
+    if (this.#key) { const fp = createHash("sha256").update(this.#key).digest("hex");
+      _macVersionFloor.set(fp, Math.max(_macVersionFloor.get(fp) ?? -1, version)); }
   }
   static #make(hosts, version, key = null) {
     if (!Array.isArray(hosts)) throw new TypeError("allowlist hosts must be an array");
@@ -8346,6 +8474,10 @@ export class AllowlistStore {
     if (expectedVersion !== undefined && expectedVersion !== this.#snap.version)
       throw new Error(`allowlist version conflict: expected ${expectedVersion}, current ${this.#snap.version}`);
     const next = AllowlistStore.#make(validated.hosts, this.#snap.version + 1, this.#key);
+    this.#gen += 1; _storeGen.set(this.#token, this.#gen); // revoke superseded snapshots (round43)
+    bindLineage(next, [{ store: this.#token, gen: this.#gen }]);
+    if (this.#key) { const fp = createHash("sha256").update(this.#key).digest("hex");
+      _macVersionFloor.set(fp, Math.max(_macVersionFloor.get(fp) ?? -1, next.version)); }
     this.#snap = next; // single atomic reference swap
     return next;
   }

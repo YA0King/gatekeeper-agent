@@ -220,7 +220,11 @@ export class AuditLog {
             const trash = lockPath + ".stale." + randomBytes(6).toString("hex");
             renameSync(lockPath, trash);
             const stolen = (() => { try { return readRegularSync(trash, 4096); } catch { return null; } })();
-            if (before !== null && stolen !== before) {
+            const trashAge = (() => { try { return Date.now() - lstatSync(trash).mtimeMs; } catch { return 0; } })();
+            if ((before !== null && stolen !== before) || (trashAge <= 30_000 && trashAge >= -60_000)) {
+              // Round-43: stale lock may have been released and replaced
+              // by a fresh one before we read `before` (tokens match);
+              // the renamed lock's own mtime proves freshness.
               // Round-42: we renamed a FRESH lock, not the stale one.
               try { if (!existsSync(lockPath)) renameSync(trash, lockPath); else unlinkSync(trash); } catch {}
             } else { try { unlinkSync(trash); } catch {} }
@@ -244,7 +248,8 @@ export class AuditLog {
       renameSync(lock.lockPath, trash);
       if (readRegularSync(trash, 4096) === lock.token) unlinkSync(trash);
       else if (!existsSync(lock.lockPath)) renameSync(trash, lock.lockPath); // was someone else's fresh lock: restore
-      else unlinkSync(trash);
+      else { /* round43: third lock exists; deleting trash would kill
+        the second holder's lock record — leave it for stale-steal */ }
     } catch {}
   }
   recoverIncompleteTail() {
@@ -422,7 +427,7 @@ export class AuditLog {
         && frags.reduce((a, x) => a + x.length, 0) >= 32;
       const curLeafCount = leaves.length;
       for (const pe of this.entries.slice(-8)) walk(pe.action);
-      const prevJoined = leaves.slice(curLeafCount).join("");
+      const prevJoined = leaves.slice(curLeafCount).join("").slice(-16384); // round43: cap cross-entry scan tax
       const crossEntry = joined.length >= 4 && prevJoined.length > 0
         && scanPayload([prevJoined + joined]) && !scanPayload([joined]); // round42 cross-entry shard
       if (sharded || crossEntry || (joined.length >= 16 && scanPayload([joined]))) {
@@ -458,7 +463,8 @@ export class AuditLog {
         const curSize = existsSync(this.path) ? statSync(this.path).size : 0;
         if (curSize !== (this.fileSize ?? 0)) {
           const stampBefore = this._fileStamp();
-          const fresh = new AuditLog(this.path, this.hmacKey ? { hmacKey: this.hmacKey, maxFileBytes: this.maxFileBytes ?? undefined } : { hmacKey: null, maxFileBytes: this.maxFileBytes ?? undefined });
+          const fresh = this._trySuffixAdopt(curSize)
+            || new AuditLog(this.path, this.hmacKey ? { hmacKey: this.hmacKey, maxFileBytes: this.maxFileBytes ?? undefined } : { hmacKey: null, maxFileBytes: this.maxFileBytes ?? undefined });
           const extendsUs = fresh.entries.length >= this.entries.length
             && (this.entries.length === 0 || fresh.entries[this.entries.length - 1]?.hash === this.lastHash);
           if (!fresh.corrupt && extendsUs && this._fileStamp() === stampBefore)
@@ -482,7 +488,8 @@ export class AuditLog {
           // and adopt only a verified chain that extends our head
           // (round38: pre-verified outside the lock when stamp held).
           const fresh = (preAdopt && preAdopt.stamp === this._fileStamp()) ? preAdopt.fresh
-            : new AuditLog(this.path, this.hmacKey ? { hmacKey: this.hmacKey, maxFileBytes: this.maxFileBytes ?? undefined } : { hmacKey: null, maxFileBytes: this.maxFileBytes ?? undefined });
+            : (this._trySuffixAdopt(cur)
+              || new AuditLog(this.path, this.hmacKey ? { hmacKey: this.hmacKey, maxFileBytes: this.maxFileBytes ?? undefined } : { hmacKey: null, maxFileBytes: this.maxFileBytes ?? undefined }));
           const extendsUs = fresh.entries.length >= this.entries.length
             && (this.entries.length === 0 || fresh.entries[this.entries.length - 1]?.hash === this.lastHash);
           if (fresh.corrupt || !extendsUs)
@@ -524,7 +531,7 @@ export class AuditLog {
             try { const b = Buffer.alloc(cur - start); readSync(fd, b, 0, b.length, start); text = b.toString("utf8"); }
             finally { closeSync(fd); }
             const lines = text.split("\n").filter((l) => l.trim());
-            try { tail = parseActionJson(lines.at(-1)); break; }
+            try { tail = parseActionJson(lines.at(-1).replace(/^\uFEFF/, "")); break; } // round43 BOM single-entry
             catch { if (start === 0) throw new Error("audit tail unparseable (fail-closed)"); }
           }
           if (tail.seq !== this.entries.length - 1 || tail.hash !== this.lastHash)
@@ -537,6 +544,29 @@ export class AuditLog {
               && (!this.hmacKey || (tm && digestEqual(this.macFor(tail), tm))); } catch { tailOk = false; }
           if (!tailOk)
             throw new Error("audit tail entry tampered externally — refusing to fork chain");
+        }
+        // Round-43: trailing blank lines/whitespace are tolerated on
+        // load, but appending after them turned them into a corrupt
+        // MIDDLE blank line (permanent brick). Normalize the tail
+        // under the lock: truncate to the last entry byte.
+        if (cur > 0 && this.entries.length) {
+          let end = cur;
+          outer: while (end > 0) {
+            const start = Math.max(0, end - 65536);
+            const fdT = openRegularSync(this.path, fsConstants.O_RDONLY);
+            let b; try { b = Buffer.alloc(end - start); readSync(fdT, b, 0, b.length, start); }
+            finally { closeSync(fdT); }
+            for (let i = b.length - 1; i >= 0; i--) {
+              if (![9, 10, 13, 32].includes(b[i])) { end = start + i + 1; break outer; }
+            }
+            end = start;
+          }
+          if (end > 0 && end < cur) {
+            this.#assertLock(lock);
+            const fdW = openRegularSync(this.path, fsConstants.O_RDWR);
+            try { ftruncateSync(fdW, end); fsyncSync(fdW); } finally { closeSync(fdW); }
+            cur = end; this.fileSize = end;
+          }
         }
         let prefix = "";
         if (cur > 0) {
@@ -574,6 +604,43 @@ export class AuditLog {
   // (or with the wrong) key fails closed instead of silently downgrading.
   // round40 (GPT-6 + Sol): verify() must check the backing FILE, not only
   // stale in-memory entries — a same-size edit after load was invisible.
+  // Round-43 incremental adopt: alternating writers made every append
+  // reload+verify the whole chain (O(n^2)). If the file only grew,
+  // read the suffix from our known size and verify just those entries
+  // link to our head (seq/prev/hash/MAC). Any doubt -> full reload.
+  _trySuffixAdopt(curSize) {
+    try {
+      const base = this.fileSize ?? 0;
+      if (!this.path || base <= 0 || curSize <= base || this.corrupt) return null;
+      const fd = openRegularSync(this.path, fsConstants.O_RDONLY);
+      let text;
+      try { const b = Buffer.alloc(curSize - base);
+        let off = 0; while (off < b.length) { const n = readSync(fd, b, off, b.length - off, base + off); if (n <= 0) break; off += n; }
+        if (off !== b.length) return null;
+        text = b.toString("utf8");
+      } finally { closeSync(fd); }
+      if (!text.startsWith("\n") && base > 0) {
+        // Our fileSize may sit mid-line only if external writer
+        // appended without newline after our last entry — suffix
+        // then starts with the new entry directly; parse handles it.
+      }
+      const lines = text.split("\n").filter((l) => l.trim());
+      if (!lines.length) return null;
+      const added = [];
+      let prev = this.lastHash;
+      for (let i = 0; i < lines.length; i++) {
+        const e = parseActionJson(lines[i].replace(/^\uFEFF/, ""));
+        if (!e || e.seq !== this.entries.length + i || e.prev !== prev) return null;
+        const { hash: h, mac, ...rest } = e;
+        if (!digestEqual(hash(canonical(rest)), h)) return null;
+        if (mac !== undefined || this.hmacKey) {
+          if (!this.hmacKey || !mac || !digestEqual(this.macFor(e), mac)) return null;
+        }
+        added.push(e); prev = h;
+      }
+      return { entries: [...this.entries, ...added], lastHash: prev, fileSize: curSize, corrupt: null };
+    } catch { return null; }
+  }
   verify(expectedHead = null) {
     if (this.corrupt) return { ok: false, at: this.corrupt.line, why: this.corrupt.why };
     if (this.path) {
@@ -587,6 +654,12 @@ export class AuditLog {
       if (fresh.entries.length > this.entries.length) { // external append: adopt disk truth
         this.entries = fresh.entries; this.lastHash = fresh.lastHash; this.fileSize = fresh.fileSize; this._stale = false;
       }
+      // Round-43: fresh ctor already verified the disk chain; a second
+      // _verifyMemory pass doubled verify cost.
+      if (expectedHead !== null && expectedHead !== undefined && !digestEqual(this.lastHash, expectedHead))
+        return { ok: false, why: "head mismatch — log truncated or extended since checkpoint", head: this.lastHash };
+      this._cacheVerify(true);
+      return { ok: true, entries: this.entries.length, head: this.lastHash, keyed: Boolean(this.hmacKey) };
     }
     return this._verifyMemory(expectedHead);
   }
@@ -625,6 +698,10 @@ export class AuditLog {
   }
   checkpoint() {
     if (this.corrupt) throw new Error("audit log corrupt — refusing checkpoint (fail-closed)");
+    // Round-43: never export a head the disk no longer holds
+    // (external truncation/tamper); verify() adopts external appends.
+    if (this.path) { const v = this.verify();
+      if (!v.ok) throw new Error("audit log diverged from disk — refusing checkpoint (fail-closed): " + v.why); }
     const cp = { entries: this.entries.length, head: this.lastHash, keyed: Boolean(this.hmacKey), exportedAt: new Date().toISOString() };
     if (this.hmacKey) cp.headMac = createHmac("sha256", this.hmacKey)
       .update(canonical({ entries: cp.entries, head: cp.head, exportedAt: cp.exportedAt })).digest("hex");
@@ -703,27 +780,8 @@ export class AuditLog {
     if (c && c.entries === this.entries.length && c.head === this.lastHash && c.stamp === this._fileStamp())
       return c.ok;
     let ok = false;
-    try { ok = this.verify().ok; } catch { ok = false; }
-    if (ok && this.path && (!c || c.stamp !== this._fileStamp())) {
-      // File changed externally — or the cache is EMPTY (constructed
-      // over an empty/missing file, then garbage was written behind
-      // our back): re-verify the ON-DISK chain, not just memory (a
-      // same-size edit is invisible to in-memory verify, and an empty
-      // in-memory chain verifies trivially over a corrupt file).
-      try {
-        const fresh = new AuditLog(this.path, this.hmacKey ? { hmacKey: this.hmacKey, maxFileBytes: this.maxFileBytes ?? undefined } : { hmacKey: null, maxFileBytes: this.maxFileBytes ?? undefined });
-        ok = !fresh.corrupt && fresh._verifyMemory().ok // ctor already verified disk; avoid 5x full verify
-          && fresh.entries.length >= this.entries.length
-          && (this.entries.length === 0 || fresh.entries[this.entries.length - 1]?.hash === this.lastHash);
-        if (ok && fresh.entries.length > this.entries.length) {
-          // External append: RELOAD counts/head from disk. Reporting
-          // stale in-memory counts with chainValid:true was a lie by
-          // omission — analytics must describe the actual chain.
-          this.entries = fresh.entries; this.lastHash = fresh.lastHash; this.fileSize = fresh.fileSize;
-          this._stale = false;
-        } else if (!ok) this._stale = true; // diverged/shrunk: counts are stale until reload
-      } catch { ok = false; this._stale = true; }
-    }
+    try { ok = this.verify().ok; } catch { ok = false; } // round43: verify() is disk-aware+adopting; no second fresh pass
+    if (!ok) this._stale = true; else this._stale = false;
     this._cacheVerify(ok);
     return ok;
   }
@@ -763,17 +821,22 @@ export function fileAnchorSink(path) {
       }
       // Round-42: crash partial tail must not brick the sink forever:
       // truncate an unparseable non-newline-terminated final line.
+      let anchorPrefix = "";
       try { const rawB = readRegularBufferSync(path);
         if (rawB.length && rawB[rawB.length - 1] !== 10) {
           const cutB = rawB.lastIndexOf(10) + 1;
-          let tailOk = false; try { const x = parseActionJson(rawB.subarray(cutB).toString("utf8")); tailOk = !!x?.head; } catch {}
+          let tailOk = false;
+          try { const x = parseActionJson(rawB.subarray(cutB).toString("utf8").replace(/^\uFEFF/, ""));
+            tailOk = !!x && /^[0-9a-f]{64}$/.test(x.head || "")
+              && Number.isSafeInteger(x.entries) && x.entries >= 0; } catch {}
           if (!tailOk) { const fdT = openRegularSync(path, fsConstants.O_RDWR);
             try { ftruncateSync(fdT, cutB); fsyncSync(fdT); } finally { closeSync(fdT); } }
+          else anchorPrefix = "\n"; // round43: complete tail w/o newline must not be concatenated
         } } catch (e) { if (!existsSync(path)) {} else throw e; }
       const fd = openRegularSync(path, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND, 0o600);
       try {
         try { fchmodSync(fd, 0o600); } catch {}
-        const buf = Buffer.from(JSON.stringify(cp) + "\n");
+        const buf = Buffer.from(anchorPrefix + JSON.stringify(cp) + "\n");
         let off = 0;
         while (off < buf.length) { const n = writeSync(fd, buf, off, buf.length - off); if (n <= 0) throw new Error("anchor write made no progress (fail-closed)"); off += n; }
         fsyncSync(fd); // durability failure must surface, never report a saved checkpoint that is not
