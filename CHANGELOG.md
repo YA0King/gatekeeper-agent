@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased — round 47 hunters A/B/C
+- Amount: coin-name units (bitcoin/ethereum/ether/solana/cardano/tether/gold/points...) unknown-unit Infinity, scale-suffix keys (amountThousands/amountK/amountM/amountWan...), percentage add-on cap discontinuity removed (taxRate:5000 counts, apr/apy/percent generic), multiplier plurals (fortnights/households/...), currency-sibling forces ambiguous crypto codes (dai+USD), checkout/membership/etc amount nouns, *Premium suffix.
+- Identity: single-word name verbs (drain/push/clone/commit/rollback/provision/scale/airdrop/authenticate/onboard/unfollow/passwd/iptables...) hold. Sensitive paths: dotless/segment-order forms (npmrc, secrets/config, customers.sql, env.txt), identity/finance/HR/medical/history equivalents, Chinese sensitive path words, bare globs (*.csv).
+- PII prose: inverted OTP, generic/spelled/grouped codes, salary/finance prose, birthdate formats, medical prose, bare coordinates/plus codes, phone/driver-license/SWIFT, credential without "is", Chinese PII labels; short-ZH redact fast-path fixed.
+- Secrets: prefix case/separator variants (SK-proj-/sk_proj_/sk.proj./skproj, lowercase AKIA/AIza, uppercase XOXB-, lowercase PEM) hold+redact; 1-char padded b64/hex shards join-scanned; redact key-shard value tail scrubbed; isPrivateHost invalid fail-closed; DNS address with port refused.
+- Trust/audit: cross-entry frag-only shard joins blank second half; alternating spend/egress holds crossing-only; mergePolicies noop partner ({denyActions:[]}) = default constraint; approval digest-probe burns after 5; recordSpend unknown unit overCap.
+- Tests 591 -> 598 (test/dig-round47-20261224.test.js, 7 tests).
+
 ## Unreleased — round 46 hunters A/B/C
 - Amount arrays: multiplier/amount key判定 generic (prices x copies/seats/months/itemCount/orderQty/totalQuantity/unitsOrdered/dozen/repeatCount/numItems; rates/fares/ticketPrices/seatPrices/licensePrices/subscriptionPrices/unitAmounts/unitFees/priceList/unitRates x quantity; price x seatCounts/itemCounts/unitCounts/orderQuantities/copies arrays; prices x quantity array; amountCents array). Zip length mismatch uses max multiplier (fail-closed), never first-element.
 - Identity: wrapper key spellings (tool_calls/tool_use/FunctionCall/functioncall/FUNCTION_CALL/tool-use/function-call) and nested params.functionCall checked; name inflections (deletes/sent/minting/buying/paying), flat compounds (resetpassword/exportprivatekey/disable2fa/grantadmin), alternating case and digit tails (DeLeTe/delete2) hold; signage/postage/weekly report pass.

@@ -180,9 +180,12 @@ test("r27A6: amount key compounds and bare small units", () => {
     "annualBill", "annualPayment", "yearlyPayment", "weeklyPayment", "dailyPayment",
     "paise", "paisa", "centavos", "sen", "satang", "kip", "riel", "kyat", "taka", "som",
     "tenge", "manat", "lari", "dram", "lek", "denar", "leu", "lei", "reais", "soles",
-    "quetzal", "lempira", "cordoba", "guarani", "boliviano", "colon", "balboa", "finney",
-    "szabo", "shannon", "babbage", "microalgo"])
+    "quetzal", "lempira", "cordoba", "guarani", "boliviano", "colon", "balboa", "microalgo"])
     assert.equal(spendAmountOf({ type: "list", params: { [k]: 100, currency: "USD" } }), 100, k);
+  // Round-47: ETH sub-units are unknown-unit like gwei/wei, even
+  // beside a USD sibling (the unit is in the key name itself).
+  for (const k of ["finney", "szabo", "shannon", "babbage"])
+    assert.equal(spendAmountOf({ type: "list", params: { [k]: 100, currency: "USD" } }), Infinity, k);
   assert.equal(spendAmountOf({ type: "list", params: { payments: [60, 60] } }), 120);
   assert.equal(spendAmountOf({ type: "list", params: { values: [60, 60] } }), 120);
   assert.equal(spendAmountOf({ type: "list", params: { headers: { "X-Balance": 100 } } }), 100);

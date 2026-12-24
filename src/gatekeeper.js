@@ -334,8 +334,8 @@ export function createGate(opts = {}) {
       // per-hit (same disk-fill guard as velocity/deny crossings).
       const holdKind = verdict.codes?.includes("SPEND_VELOCITY") ? "spend"
         : verdict.codes?.includes("EGRESS_VELOCITY") ? "egress" : null;
-      if (holdKind === "spend") { spendSuppressed++; egressSuppressed = 0; }
-      else if (holdKind === "egress") { egressSuppressed++; spendSuppressed = 0; }
+      if (holdKind === "spend") spendSuppressed++; // r47: alternating kinds do not re-cross
+      else if (holdKind === "egress") egressSuppressed++;
       else { spendSuppressed = 0; egressSuppressed = 0; }
       const holdCount = holdKind === "spend" ? spendSuppressed : egressSuppressed;
       if (holdKind && holdCount > 1)
@@ -476,7 +476,7 @@ export function createGate(opts = {}) {
       if (amt > 0 && Number.isFinite(amt)) recordSpendEntry(t, amt);
       prune(t);
       const total = totalSpent();
-      const overCap = spendCap != null && total > spendCap;
+      const overCap = !Number.isFinite(amt) || (spendCap != null && total > spendCap); // r47 unknown unit
       return { ok: !overCap && Number.isFinite(amt), overCap, actionsLastMinute: stampCount(), spendLastHourUsd: total, velocitySuppressed, action: snap, snapshotDigest: snapshotDigestOf(snap) };
     },
     stats() {

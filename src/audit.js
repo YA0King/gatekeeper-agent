@@ -504,7 +504,14 @@ export class AuditLog {
       const curHit = joined.length >= 16
         && (scanPayload([joined]) || scanPayload([joinedRev]));
       const crossEntry = !curHit && joined.length >= 4 && prevJoined.length > 0
-        && (scanPayload([prevJoined + joined]) || scanPayload([joined + prevJoined]));
+        && (scanPayload([prevJoined + joined]) || scanPayload([joined + prevJoined])
+          // Round-47 F1: frag-only joins — identity/key leaves between
+          // the two halves kept them from ever being adjacent.
+          || (() => { const pf = prev.filter((x) => x.frag).map((x) => x.s).join("").slice(-4096);
+              const cf = cur.filter((x) => x.frag).map((x) => x.s).join("");
+              return pf && cf && (scanPayload([pf + cf]) || scanPayload([cf + pf])
+                || prev.filter((x) => x.frag).some((x) => cur.filter((y) => y.frag)
+                    .some((y) => scanPayload([x.s + y.s]) || scanPayload([y.s + x.s])))); })());
       // Head shard already per-field redacted to a marker (agentDid/
       // reasons/approver half of a secret): the verbatim tail token
       // in this entry is partial credential disclosure. Marker in

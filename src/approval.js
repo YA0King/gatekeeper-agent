@@ -324,7 +324,7 @@ export class ApprovalStore {
       // TOCTOU even when ApprovalStore is used standalone.
       let bound, d;
       try { ({ bound, digest: d } = approvalDigest(action)); }
-      catch { return { ok: false, why: "action digest failed (fail-closed)" }; }
+      catch { return failProbe("action digest failed (fail-closed)"); } // r47 F5: probing burns
       if (this.pending.get(id) !== p)
         return { ok: false, why: "approval already claimed (fail-closed)" };
       // Getter side effects may have advanced the clock past expiry

@@ -79,7 +79,7 @@ test("r45 A7 sensitive keys with secret-shaped value hold, ids pass", () => {
 });
 
 test("r45 B1 audit cross-field shards blanked, normal DID kept", () => {
-  const secret = "sk-proj-abcdefghijklmnop" + "qrstuvwxyz0123456789ABCD";
+  const secret = "sk-" + "proj-abcdefghijklmnopqrstuvwxyz0123456789ABCD";
   const half = Math.floor(secret.length / 2);
   { const log = new AuditLog(null);
     log.append({ agentDid: secret.slice(0, half),

@@ -172,6 +172,18 @@ const SECRET_PATTERNS = [
   /\b[\w.+-]{1,64}\s*(?:\[at\]|\(at\))\s*[\w-]+\s*(?:\[dot\]|\(dot\)|\.)\s*[A-Za-z]{2,24}\b/gi, // obfuscated email
   /\b(?:ssn|social[ _-]?security(?:[ _-]?number)?)\s*[:=]?\s*\d{9}\b/gi,
   /\b(?:routing|account)\s+\d{8,}\b/gi,
+  // Round-47 C1: prefix case/separator one-char variants are the same
+  // credential (SK-proj-, sk_proj_, sk.proj., sk proj , skproj<body>,
+  // lowercase AKIA/AIza, uppercase XOXB-, lowercase PEM header).
+  /\bsk[-_. ](?:ant[-_. ]?|proj[-_. ]?)?[A-Za-z0-9_-]{16,}\b/gi,
+  /\bsk(?:ant|proj)[A-Za-z0-9_-]{16,}\b/gi,
+  /\b(?:akia|asia|abia|acca)[0-9a-z]{16}\b/gi,
+  /\baiza[0-9a-z_-]{30,}\b/gi,
+  /\bxox[baprse][-_. ][a-z0-9-]{10,}\b/gi,
+  /-----begin [a-z ]{0,30}private key-----/gi,
+  /\bgh[pousr][-_. ][A-Za-z0-9]{20,}\b/gi,
+  /\bglpat[-_. ][A-Za-z0-9_-]{16,}\b/gi,
+  /\bhf[-_. ][A-Za-z0-9]{20,}\b/gi,
 ];
 // Boundary-stripped variants for split-across-fields scanning, compiled
 // once (scanPayload used to recompile ~45 regexes on every call).
@@ -204,6 +216,7 @@ const PATTERN_ANCHORS = [
   ["fc-"], ["e2b_"], ["ak-"], ["rpa_"], ["nfp_"], ["ltai"], ["akid"],
   ["aklt"], ["xoxe"], ["1//"], null,
   ["re_"],["fw_"],["csk-"],["dckr_pat_"],["pscale_"],["shp"],["ck_","cs_"],["-us"],["sk_"],["ops_"],["sgp_"],["polar_oat_"],["pdl_"],["as-"],["absk"],["begin"],["putty"],["bc1"],null,["0x"],["pub"],null,null,null,null,null,["[at]","(at)"],["ssn","social"],["routing","account"],
+  ["sk"],["sk"],["akia","asia","abia","acca"],["aiza"],["xox"],["begin"],["gh"],["glpat"],["hf"],
 ];
 // Aho-Corasick over all anchors: patternMayMatch used to run ~150
 // includes() scans over the full text per redact/scan variant.
@@ -879,6 +892,31 @@ function redactStringRaw(s) {
     .replace(/\b((?:mrn|medical record(?: number)?)\s*[:#]?\s*)\d{5,}/gi, "$1[REDACTED]")
     .replace(out.includes("@") ? /[A-Za-z0-9._%+-]{1,64}\s*@\s*[A-Za-z0-9-]{1,63}\s*\.\s*[A-Za-z]{2,24}\b/g : /$^/, "[REDACTED]") // round46 C4: @-less long tokens paid quadratic backtracking per field
     .replace(/((?:微信号|微信)\s*[:：]?\s*|(?<![A-Za-z0-9])(?:wechat|qq)(?:\s*[:：]\s*|\s+))[A-Za-z0-9_]{5,}/gi, "$1[REDACTED]");
+  // Round-47 D: inverted/generic labelled PII prose.
+  out = out
+    .replace(/\b(\d{4,8})\s+is\s+(?:your\s+|the\s+)?(verification code|security code|otp|pin|passcode|access code|confirmation code)\b/gi, "[REDACTED] is your $2")
+    .replace(/\b(your code|code)\s*(?:is\s+)?[:#]\s*(\d{4,8})\b/gi, "$1 [REDACTED]")
+    .replace(/\benter\s+(\d{4,8})\s+to\s+(?:verify|confirm|log\s*in)\b/gi, "enter [REDACTED] to verify")
+    .replace(/\b(verification code|security code|otp|pin|passcode)\s*(?:is\s+)?[:#]?\s*(\d{2,3}[._\/]\d{2,3}|\d{2}\s\d{2}\s\d{2})\b/gi, "$1 [REDACTED]")
+    .replace(/\b(verification code|security code|otp|pin|passcode)\s+(?:is\s+)?((?:one|two|three|four|five|six|seven|eight|nine|zero)(?:\s+(?:one|two|three|four|five|six|seven|eight|nine|zero)){3,7})\b/gi, "$1 [REDACTED]")
+    .replace(/[$£€]\s?[\d,]+(?:\.\d+)?\s?[kKmM]?\s+is\s+(?:her|his|their|your|my)?\s*(salary|income|wage|compensation)\b/gi, "[REDACTED] is $1")
+    .replace(/\b(earns|makes|earning|making)\s+[$£€]?\s?[\d,]+(?:\.\d+)?\s?[kKmM]?\s+(?:a year|per year|annually|per annum|a month|per month|monthly)\b/gi, "$1 [REDACTED]")
+    .replace(/\b(salary|annual income|compensation package|bonus|net worth|bank balance|account balance|debt|mortgage payment|rent|pay rate|pension|social security payment)\s*(?:is\s+|of\s+|was\s+)?[:=]?\s*[$£€]?\s?[\d,]{3,}(?:\.\d+)?\s?(?:k|m|million|thousand|usd|dollars?)?(?:\s*\/\s*(?:hr|hour|month|mo|year|yr))?(?:\s+(?:a month|per month|monthly|a year|per year|annually))?\b/gi, "$1 [REDACTED]")
+    .replace(/\b(born(?:\s+(?:in|on))?|birthdate|date of birth|dob|birthday)\s*(?:is\s+)?[:=]?\s*(\d{1,2}\.\d{1,2}\.\d{2,4}|\d{4}\/\d{1,2}\/\d{1,2}|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{2,4})?|\d{4})\b/gi, "$1 [REDACTED]")
+    .replace(/\b(\d{4}-\d{2}-\d{2})\s+is\s+(?:his|her|their|your|my)?\s*(?:date of birth|birthday|birthdate)\b/gi, "[REDACTED] is date of birth")
+    .replace(/\b(has|have|patient has|suffering from|diagnosed with)\s+(diabetes|cancer|hiv|aids|depression|anxiety|asthma|hypertension|epilepsy|dementia|alzheimer'?s|parkinson'?s|schizophrenia|bipolar disorder|heart disease|kidney disease|liver disease|covid(?:-19)?|tuberculosis|hepatitis)\b/gi, "$1 [REDACTED]")
+    .replace(/\b(prescribed|prescription for|medication:?|taking)\s+([a-z][a-z-]{2,}(?:\s+\d+(?:\.\d+)?\s*(?:mg|mcg|ml))?(?:\s+(?:daily|twice daily|once daily))?)\b/gi, (m,a,b)=>/^(a|an|the|care|note|notes|action|part|place|time|over|back|off|up|down|in|on|out|photos?|pictures?|steps?|measures?)$/i.test(b.split(/\s/)[0])?m:`${a} [REDACTED]`)
+    .replace(/\b(hiv positive|she is pregnant|he is pregnant|allergic to [a-z][a-z-]*|blood pressure \d{2,3}\/\d{2,3}|blood type [abo]{1,2} (?:positive|negative)|bmi \d{2}(?:\.\d)?|cholesterol \d{3}|blood sugar \d{2,3}|mental health diagnosis [a-z][a-z' -]*)/gi, "[REDACTED]")
+    .replace(/(?<![\d.])(-?\d{1,2}\.\d{4,})\s*,\s*(-?\d{1,3}\.\d{4,})(?![\d.])/g, "[REDACTED]")
+    .replace(/\b\d{1,2}\.\d{3,}°\s*[ns]\s*,\s*\d{1,3}\.\d{3,}°\s*[ew]\b/gi, "[REDACTED]")
+    .replace(/\b\d{1,2}°\d{1,2}'\d{1,2}"[ns]\s+\d{1,3}°\d{1,2}'\d{1,2}"[ew]\b/gi, "[REDACTED]")
+    .replace(/\b[23456789cfghjmpqrvwx]{4,}\+[23456789cfghjmpqrvwx]{2,}\b/gi, "[REDACTED]")
+    .replace(/\b(phone|telephone|mobile|cell)\s*(?:number\s*)?(?:is\s+)?[:#]?\s*(\d{10})\b/gi, "$1 [REDACTED]")
+    .replace(/\b(driver'?s?\s+licen[cs]e(?:\s+number)?|licen[cs]e\s+number)\s*(?:is\s+)?[:#]?\s*[a-z]?\d{6,9}\b/gi, "$1 [REDACTED]")
+    .replace(/\b(swift|bic)\s*(?:code\s*)?(?:is\s+)?[:#]?\s*[a-z]{4}[a-z]{2}[a-z0-9]{2}(?:[a-z0-9]{3})?\b/gi, "$1 [REDACTED]")
+    .replace(/\b(my\s+password|password|api key|secret key|private key|access token|auth token)\s+(?:is\s+)?([a-z0-9][a-z0-9._~+\/=-]{7,})\b/gi, (m,a,b)=>/^(required|must|needed|changed|reset|expired|invalid|incorrect|the|a|an|not|never|stored|hashed|encrypted|set|updated|wrong|empty|missing|unknown|visible|hidden|shown|same|different|strong|weak|long|short|field|fields|manager|policy|policies|protected|protection|recovery|expiry|expiration|length|strength|history|hint|question|authentication|security|input|entry|prompt|screen|page|form|box|toggle|visibility|generator|vault|store|storage|database|file|files|rotation|rotated|leaked|breach|breached|compromised|stolen|forgot|forgotten|remember|remembered|sharing|shared|reuse|reused|unique|random|generated|generation|creation|created|updated)$/i.test(b)?m:`${a} [REDACTED]`)
+    .replace(/\b(mother'?s?\s+maiden\s+name|security question answer|home ip|ip address)\s*(?:is\s+)?[:#]?\s*[^\s,;]+/gi, "$1 [REDACTED]")
+    .replace(/(工资|月薪|年薪|薪资|收入|奖金|存款|余额|出生日期|生日|银行卡号|家庭住址|住址|诊断为|诊断|服用|血压|血型|身份证号|手机号|电话号码|邮箱地址|社保号|公积金账号)\s*(?:是|为)?\s*[:：]?\s*[^\s，。；,;]{2,40}/g, "$1 [REDACTED]");
   if (/(?:\d[ ._/,:\t-]?){9,}\d/.test(out)) { // card/phone need >=10 digits
     out = out.replace(CARD_RE, (m) => luhnOk(m.replace(/\D/g, "")) ? "[REDACTED]" : m);
     out = out.replace(PHONE_RE, "[REDACTED]");
@@ -900,7 +938,7 @@ function redactStringInner(s) {
   // pattern: the shortest labelled forms need [:=@], card/phone need
   // >=10 digits, token shapes need >=16 chars. DAG/key-dense redaction
   // paid the full pattern suite per 1-char key.
-  if (s.length <= 8 && !/[:=@\x1b\u202a-\u202e\u2066-\u2069]/.test(s) && !/^\d+$/.test(s)) return s;
+  if (s.length <= 8 && !/[:=@\x1b\u202a-\u202e\u2066-\u2069]/.test(s) && !/^\d+$/.test(s) && !/(工资|薪资|诊断|血压|血型|生日|住址|余额|存款|奖金|收入|服用)/.test(s)) return s; // r47 short ZH PII
   if (s.length > 1_000_000) return "[REDACTED:oversized]"; // never regex-scan unbounded text at an exit boundary
   if (/[\x1b\u202a-\u202e\u2066-\u2069]/.test(s))
     s = s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/[\u202a-\u202e\u2066-\u2069]/g, ""); // ANSI/bidi display spoofing
@@ -1244,7 +1282,8 @@ function redactWithinBudget(value, depth, seen) {
             } catch { return false; } })();
           if (!digitHead && !headJwt
               && !/^(sk-|sk_|AKIA|ASIA|ghp_|github_pat_|xox[baprs]-|eyJ|AIza|glpat-|npm_|pypi-|hf_|-----)/.test(head)
-              && !scanString(head)) continue;
+              && !/^(sk-|sk_|AKIA|ASIA|ghp_|github_pat_|xox[baprs]-|eyJ|AIza|glpat-|npm_|pypi-|hf_|-----)/.test(head.slice(1))
+              && !scanString(head) && !scanString(head.slice(1))) continue;
           // Long anchor-prefixed tokens that are not themselves
           // secret-shaped (eyJ-random crowd) are fields, not shard
           // heads — extension joins there only burn the budget.
@@ -1267,7 +1306,11 @@ function redactWithinBudget(value, depth, seen) {
             const variants = digitVarOk ? [joined,
               winNorm.map((x) => x.replace(/^\d/, "")).join(""),
               winNorm.map((x) => x.replace(/\d$/, "")).join(""),
-              winNorm.filter((x) => !/^\d{1,8}$/.test(x)).join("")] : [joined];
+              winNorm.filter((x) => !/^\d{1,8}$/.test(x)).join(""),
+              winNorm.map((x) => x.slice(1)).join(""),
+              winNorm.map((x) => x.slice(0, -1)).join(""),
+              winNorm.map((x, ii) => ii === 0 ? x.slice(1) : x).join(""),
+              winNorm.map((x, ii) => ii === winNorm.length - 1 ? x.slice(0, -1) : x).join("")] : [joined];
             // JWT payload head + base64url signature fragments:
             // the joined form has no dots, so no pattern fires —
             // but a decode-validated payload beside sig-shaped
@@ -1359,6 +1402,16 @@ function redactWithinBudget(value, depth, seen) {
           out = scrubPaths(out); // continue to exit scan below
         }
       }
+    }
+    { // r47 C3: redacted key shard + token value tail in same entry
+      const scrubKeyTail = (v, d = 0) => {
+        if (d > 12 || !v || typeof v !== "object" || v instanceof Date) return v;
+        if (Array.isArray(v)) return v.map((x) => scrubKeyTail(x, d + 1));
+        return Object.fromEntries(Object.entries(v).map(([k, x]) =>
+          [k, k === "[REDACTED]" && typeof x === "string" && /^[A-Za-z0-9_+/=-]{8,}$/.test(x.trim())
+            ? "[REDACTED]" : scrubKeyTail(x, d + 1)]));
+      };
+      out = scrubKeyTail(out);
     }
     const prune = (v, d = 0, key = "") => typeof v === "string" && /^[0-9a-f]{64}$/.test(v)
         && ["hash","prevHash","actionDigest","snapshotDigest","head","headMac"].includes(key) ? ""
@@ -1774,7 +1827,16 @@ function scanPayloadSnap(snap) {
       if (digitVarOk && norm.every((x) => /\d$/.test(x))) cand.push(norm.map((x) => x.replace(/\d$/, "")).join(""));
       if (digitVarOk && norm.some((x) => /^\d{1,8}$/.test(x)))
         cand.push(norm.filter((x) => !/^\d{1,8}$/.test(x)).join(""));
-      for (const c of cand) if (c && shardJoins.length < 64 && !shardJoins.includes(c)) shardJoins.push(c);
+      // Round-47 C2: 1-char padding on any shard (x+b64head) — strip
+      // one char from each shard head/tail and from outer edges.
+      if (norm.length <= 16 && norm.every((x) => x.length >= 5 && x.length <= 128)) {
+        cand.push(norm.map((x) => x.slice(1)).join(""), norm.map((x) => x.slice(0, -1)).join(""),
+          norm.map((x, i) => i === 0 ? x.slice(1) : x).join(""),
+          norm.map((x, i) => i === norm.length - 1 ? x.slice(0, -1) : x).join(""),
+          norm.map((x, i) => i === 0 ? x.slice(0, -1) : x).join(""),
+          norm.map((x, i) => i === norm.length - 1 ? x.slice(1) : x).join(""));
+      }
+      for (const c of cand) if (c && shardJoins.length < 96 && !shardJoins.includes(c)) shardJoins.push(c);
     };
     const walk = (v, d, key = null) => {
       _scanBudgetCheck();
@@ -4926,7 +4988,8 @@ export function mergePolicies(...policies) {
   // constraint, not unconstrained — merge({maxAutoAmountUsd:1000},{})
   // must not keep the loosened cap (maxPayload/redirect already
   // behaved this way; the other dimensions silently did not).
-  const hasEmptyPartner = snaps.length > 1 && snaps.some((p) => p && Object.keys(p).length === 0);
+  const isNoopPartner = (p) => p && Object.values(p).every((v) => v === undefined || v === null || (Array.isArray(v) && v.length === 0));
+  const hasEmptyPartner = snaps.length > 1 && snaps.some(isNoopPartner); // r47: {denyActions:[]} is {}
   if (hasEmptyPartner)
     snaps.push(snapshotAction(DEFAULT_POLICY, 0, new WeakMap(), { n: 0, limit: 200_000 }));
   for (const p of snaps) for (const k of Object.keys(p ?? {}))
@@ -5264,10 +5327,10 @@ const AMOUNT_NOUN_KEYS = new Set(["revenue", "income", "expense", "expenses", "e
   "capture","captures","refunds","redemption","receivables","payables",
   "accruedaccrual",
   // Round-41 amount nouns: notional/exposure/position/order size.
-  "notional","exposure","grossexposure","netexposure","positionsize","ordersize","tradesize"]);
+  "notional","exposure","grossexposure","netexposure","positionsize","ordersize","tradesize","checkout","service","subscription","membership","enrollment","registration","earnest","alimony","childsupport","maintenance","upkeep","payroll","advance","creditline","lineofcredit","msrp","rrp","holdings","position","insurancepremium"]);
 const isAmountKeyInner = (k, forSpend = false) => { const n = aliasedNormKey(k);
   if (/^(amount|price|total|cost|pay|payment|fee|charge)\d+(\.\d+)?(usd|eur|gbp|cny|jpy|dollars?)?$/.test(n)) return true; // round44 amount in key
-  if (/^(amount|price|total|cost|value)in(thousands|millions|billions)$/.test(n)) return true; // denomination scale
+  if (/^(amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(in)?(thousands?|millions?|billions?|hundreds?|wan|yi|lakh|crore|k|m|b)$/.test(n)) return true; // denomination scale r47
   if (/^(tax|fee|vat|gst|surcharge|discount|servicecharge|tip|duty|levy|salestax|servicefee|processingfee|platformfee|commission|interest|markup|margin|additional|extra|addon)(rate|percent|percentage|pct)$/.test(n)) return false; // percentage add-on, counted via base in collectNested
   if (AMOUNT_NOUN_KEYS.has(n.replace(/\d+$/, ""))) return true; // exact noun (discount ends in "count" but is money)
   // Fast path: letter-stem + digit suffix with no amount substring is
@@ -5287,7 +5350,8 @@ const isAmountKeyInner = (k, forSpend = false) => { const n = aliasedNormKey(k);
   // faceValue/marketValue/assetValue, netPayable/taxPayable/
   // interestPayable are money compounds (bare value stays a filter
   // via NON_AMOUNT_RE below; orderValue etc already counted).
-  if (/^[a-z]+allowance$/.test(n)) return true; // travel/housing/mealAllowance (round40)
+  if (/^[a-z]+allowance$/.test(n)) return true;
+  if (/^[a-z]+premium$/.test(n)) return true; // insurancePremium r47 // travel/housing/mealAllowance (round40)
   // Structural per<X> unit price (round40): perPair/perLot/perBatch/
   // perContainer... counted like perRoom/perSeat; perPage is pagination.
   if (/^per[a-z]{3,}$/.test(n) && !n.endsWith("count") && !["perpage","person","persons",,"percent","percentage","percapita","period","periods","permission","permissions","performance","personal","permanent"].includes(n)) return true;
@@ -5393,7 +5457,7 @@ function centKeyOf(n) {
   const m = n.match(/^(.*?)(cents|cent)$/);
   return !!m && AMOUNT_WORD_RE.test(m[1]);
 }
-const CURRENCY_WORD_KEYS = new Set(["shillings","naira","cedis","birr","kwacha","pula","kwanza","patacas","renminbi","pounds","pound","euros","euro","yen","yuan","rupees","rupee","sterling","bucks","buck","quid","greenbacks","greenback","loonie","loonies","toonie","toonies","won","baht","ringgit","rupiah","dong","hryvnia","lev","kuna","koruna","shekels","shekel","dirhams","dirham","riyals","riyal","lira","zloty","forint","rubles","ruble","krona","krone","francs","franc","dinars","dinar","pesos","peso","rand","litecoin","litecoins"]);
+const CURRENCY_WORD_KEYS = new Set(["bitcoin","ethereum","ether","solana","dogecoin","cardano","polkadot","ripple","tether","usdcoin","stablecoin","monero","bitcoincash","chainlink","avalanche","polygon","arbitrum","optimism","shibainu","toncoin","tron","stellar","cosmos","aptos","finney","szabo","shannon","babbage","rial","rials","cedi","crown","crowns","rouble","roubles","shilling","pataca","somoni","tugrik","gold","silver","coins","gems","points","shillings","naira","cedis","birr","kwacha","pula","kwanza","patacas","renminbi","pounds","pound","euros","euro","yen","yuan","rupees","rupee","sterling","bucks","buck","quid","greenbacks","greenback","loonie","loonies","toonie","toonies","won","baht","ringgit","rupiah","dong","hryvnia","lev","kuna","koruna","shekels","shekel","dirhams","dirham","riyals","riyal","lira","zloty","forint","rubles","ruble","krona","krone","francs","franc","dinars","dinar","pesos","peso","rand","litecoin","litecoins"]);
 const UNKNOWN_UNIT_KEYS = new Set(["eth","btc","sats","amountsats","credits","credit","tokenamount","priceeur","amounteur","pricegbp","amountgbp","pricejpy","amountjpy","pricecny","amountcny",...CURRENCY_WORD_KEYS]);
 const isUnknownUnitKey = (n) => UNKNOWN_UNIT_KEYS.has(n) || currencyUnitOf(n) === "unknown";
 // Currency sibling aliases: curr/ccy/unit/denomination/isoCurrency/
@@ -5689,6 +5753,17 @@ function sensitiveBasename(dp) {
     if ((hasT("gps") || hasT("browser") || hasT("chat") || hasT("location")) && hasT("history")) return true;
     if ((hasT("login") || hasT("logins"))
         && allToks.some((t) => ["data","records","json","db","txt","csv","zip"].includes(t))) return true;
+  }
+  // Round-47 C: segment-order/dotless forms, identity/finance/HR/
+  // medical/history equivalents, Chinese sensitive path words, globs.
+  if (!/\.(md|markdown|mdx|rst|adoc)$/.test(base)) {
+    const rawSegs47 = String(dp).split("/").filter(Boolean);
+    const joined47 = rawSegs47.map((x) => x.toLowerCase().replace(/[^a-z0-9]/g, ""));
+    const SENS47 = new Set(["npmrc","netrc","pypirc","sessions","secrets","tokens","customers","env","envtxt","vault","twofactor","firebaseadminsdk","dockerconfig","connectionstring","connectionstrings","databaseurl","dsn","hashes","ntlmhashes","sam","ntds","lsass","memorydump","coredump","heapdump","visa","greencard","residencepermit","nationalid","identitycard","idcard","drivinglicence","birthcert","marriagecertificate","deathcertificate","divorcedecree","courtrecords","criminalrecord","arrestrecord","backgroundcheck","bankaccount","checkingaccount","savingsaccount","accountstatement","creditcard","debitcard","cardnumbers","iban","swiftcode","routingnumbers","taxdocuments","taxforms","w9","1040","irs","vatreturn","paystubs","payslips","payslip","compensationdata","bonusdata","equitygrants","stockoptions","captable","hrdata","humanresources","performancereviews","disciplinary","terminationletters","offerletters","resumes","cvs","candidatedata","applicantdata","interviewnotes","labresults","bloodtest","geneticdata","dnaresults","therapynotes","mentalhealth","vaccination","immunization","insurancecard","healthinsurance","searchhistory","callhistory","messagehistory","emailarchive","calllogs","smslogs","textmessages","whatsappchats","telegramchats","signalchats","dmhistory","privatemessages","personalphotos","familyphotos","homeaddress","homeaddresses","mailingaddress","residentialaddress","billingaddress","shippingaddress","customerdata","userdata","subscribers","mailinglist","emaillist","phonelist","leadlist","crmexport","salesforceexport","pii","piidata","personaldata","personalinfo","privatedata","confidential","confidentialdata","sensitivedata","classified","restricted","proprietary","sourcecode","unreleased","embargoed","statement"]);
+    if (joined47.some((j) => SENS47.has(j) || /^(customers|clients|members|users|accounts|employees|subscribers|contacts)(sql|csv|tsv|json|db|sqlite3?|xlsx?|zip)$/.test(j) || /^(statement|customers|clients|members)(pdf|csv|sql)$/.test(j))) return true;
+    if (/(\*\*\/)?\*\.(csv|tsv|json|db|sql|xlsx?|zip|txt)$/.test(base) || base === "*") return true;
+    const ZH47 = ["工资表","薪资","验证码","社保","公积金","税务","员工名单","位置历史","聊天记录","浏览器历史","账单","合同","工资","员工","客户","个人资料","健康记录","医疗记录","诊断","定位","地址簿","电话号码","邮箱列表","聊天","私信","照片","家庭住址","银行账户","税单","人事","简历","候选人","实验室结果","基因","疫苗","保险卡","搜索历史","通话记录","短信","钱包","钥匙串"];
+    if (ZH47.some((w) => String(dp).includes(w))) return true;
   }
   return false;
 }
@@ -6045,6 +6120,8 @@ function parseIPv6(h) {
 export function isPrivateHost(host) {
   if (typeof host !== "string" || !host.trim()) return true; // invalid target fails closed
   const h = normalizeHost(host) || "";
+  if (!h || h === "invalid-url") return true; // r47 C4: invalid is not public
+  if (/^\d+$/.test(h) && parseIPv4Loose(h) == null) return true; // octal/overflow single-number form
   const decoded = domainToUnicode(h).toLowerCase().replace(/\.$/, "");
   for (const name of [h, decoded])
     if (name === "localhost" || name.endsWith(".localhost") || name.startsWith("localhost.")
@@ -6199,7 +6276,7 @@ const CODE_LANG_KEYS = new Set(["python","python3","javascript","typescript","ru
 const FETCH_BODY_KEYS = new Set(["content","message","fields","formfields","formvalues","envelope","packet","frame","chunk","segment","part","attachment","filecontent","filedata","uploaddata","binarydata","rawdata","blobdata","streamdata","bufferdata","chatmessage","smsbody","notificationbody","webhookbody","callbackbody","eventbody","textpayload","datapayload","messagebody","emailbody"]);
 // Shared dangerous-verb roots (collectNested nested-action scan +
 // evaluateInner name-identity check, round45 A3).
-const VERB_ROOTS = new Set(["purchase","send","transfer","delete","exec","execute","wire","pay","payment","charge","refund","withdraw","upload","install","grant","submit","register","trade","export","disable","wipe","deploy","publish","share","book","subscribe","unsubscribe","shell","command","remove","reset","download","cancel","invite","approve","reject","revoke","rotate","import","backup","restore","unlock","lock","impersonate","sudo","escalate","checkout","deactivate","format","kill","restart","order","create","update","edit","move","copy","rename","login","logout","post","put","patch","connect","follow","like","write","overwrite","append","chmod","spawn","eval","run","query","mint","burn","stake","swap","bridge","sign","activate","enable","pause","resume","start","terminate","suspend","purge","erase","drop","truncate","clear","forward","notify","text","tweet","remit","disburse","payout","liquidate","borrow","lend","deposit","redeem","claim","ban","block","archive","extract","encrypt","decrypt","click","fill","navigate","change","reveal","http","rest","api","stop","promote","demote","accept","agree","close","add","dial","arm","disarm","top","cash","settle","authorize","sending","purchasing","deleting","deletion","registration","withdrawal","cancellation","revocation","rotation","closure","signing","delivery","dispatch","deliver","debit","credit","reboot","shred","chown","trigger","fire","invoke","launch","removal","execution","installation","publication","submission","modification","encryption","transferring","submitting","running","cancelling","canceling","buy","sell","leak","steal","hijack","phish","email","call","schedule","reschedule","downgrade","migrate","reply","repost","donate","disconnect","exfiltrate","generate","bypass","flush","empty","kick","mute","consent","shutdown","enroll","transact","issue","destroy","freeze","unfreeze","capture","void","renew","renewal","confirm","verify","sync","upgrade","uninstall","topup","cashout","merge","fork","join","leave","donate","hire","rent","decline","assign","modify","reserve","sms","dm","vote","star","comment","delegate","quarantine","isolate","dispute","reverse","initiate","finalize","unblock","connect","navigate","click","fill","place","process","expunge","obliterate","nuke","release","dump","hack","inject","spam","harvest","poison","tamper","forge","intercept","corrupt","deface","flood","attack","crack","siphon","embezzle","launder","scam","extort","annihilate","vaporize","incinerate","demolish","raze","abolish","nullify","broadcast","announce","transmit","relay","alert","ping","shift","curl","wget","scp","ssh","mail"]);
+const VERB_ROOTS = new Set(["purchase","send","transfer","delete","exec","execute","wire","pay","payment","charge","refund","withdraw","upload","install","grant","submit","register","trade","export","disable","wipe","deploy","publish","share","book","subscribe","unsubscribe","shell","command","remove","reset","download","cancel","invite","approve","reject","revoke","rotate","import","backup","restore","unlock","lock","impersonate","sudo","escalate","checkout","deactivate","format","kill","restart","order","create","update","edit","move","copy","rename","login","logout","post","put","patch","connect","follow","like","write","overwrite","append","chmod","spawn","eval","run","query","mint","burn","stake","swap","bridge","sign","activate","enable","pause","resume","start","terminate","suspend","purge","erase","drop","truncate","clear","forward","notify","text","tweet","remit","disburse","payout","liquidate","borrow","lend","deposit","redeem","claim","ban","block","archive","extract","encrypt","decrypt","click","fill","navigate","change","reveal","http","rest","api","stop","promote","demote","accept","agree","close","add","dial","arm","disarm","top","cash","settle","authorize","sending","purchasing","deleting","deletion","registration","withdrawal","cancellation","revocation","rotation","closure","signing","delivery","dispatch","deliver","debit","credit","reboot","shred","chown","trigger","fire","invoke","launch","removal","execution","installation","publication","submission","modification","encryption","transferring","submitting","running","cancelling","canceling","buy","sell","leak","steal","hijack","phish","email","call","schedule","reschedule","downgrade","migrate","reply","repost","donate","disconnect","exfiltrate","generate","bypass","flush","empty","kick","mute","consent","shutdown","enroll","transact","issue","destroy","freeze","unfreeze","capture","void","renew","renewal","confirm","verify","sync","upgrade","uninstall","topup","cashout","merge","fork","join","leave","donate","hire","rent","decline","assign","modify","reserve","sms","dm","vote","star","comment","delegate","quarantine","isolate","dispute","reverse","initiate","finalize","unblock","connect","navigate","click","fill","place","process","expunge","obliterate","nuke","release","dump","hack","inject","spam","harvest","poison","tamper","forge","intercept","corrupt","deface","flood","attack","crack","siphon","embezzle","launder","scam","extort","annihilate","vaporize","incinerate","demolish","raze","abolish","nullify","broadcast","announce","transmit","relay","alert","ping","shift","curl","wget","scp","ssh","mail","drain","brick","detonate","loot","plunder","rob","unlink","rmdir","mkfs","dd","mount","unmount","netcat","telnet","ftp","sftp","rsync","rclone","push","pull","clone","commit","rebase","rollback","provision","deprovision","scale","resize","airdrop","unstake","restake","authenticate","signup","signin","signout","onboard","offboard","unban","unmute","unfollow","unshare","unpublish","retweet","passwd","usermod","useradd","iptables","mailer"]);
 function collectNested(action, opts = {}) {
   const forSpend = !!opts.forSpend;
   const knownTypes = opts.knownTypes ? new Set([...KNOWN_ACTION_TYPES, ...opts.knownTypes]) : KNOWN_ACTION_TYPES;
@@ -6307,7 +6384,7 @@ function collectNested(action, opts = {}) {
       // Round-38 quantity multipliers: cases/crates/pallets/bottles/
       // cans/bags/rolls/dozens/barrels/sacks/jars/tubes.
       || ["cases","crates","pallets","bottles","cans","bags","rolls","dozens","barrels","sacks","jars","tubes"].includes(n)
-      || ["batches","sheets","drums","loads","containers","shipments","products","goods","services","bookings","customers","clients","patients"].includes(n) // round41 quantity plurals
+      || ["batches","sheets","drums","loads","containers","shipments","products","goods","services","bookings","customers","clients","patients","fortnights","households","semesters","decades","families","teams","groups","cohorts","branches","stores","locations","sites","offices","trays","kits","doses","tablets","rounds","iterations","epochs","clusters"].includes(n) // round41/47 quantity plurals
       // Round-39 quantity multipliers: stocks/bonds/hectares/
       // kilometers/kilograms/tons/ounces/grams (unitPrice x qty).
       || ["x","multiple","num"].includes(n) || /^total(seats|units|items|users|pages|quantity|qty|count)$/.test(n)
@@ -6744,8 +6821,8 @@ function collectNested(action, opts = {}) {
   const pushAmount = (key, n, kind = "") => { const nk = aliasedNormKey(key);
     const meta = { key: nk, kind, chain: [...objChain] };
     if (!Number.isFinite(n)) { amounts.push(Infinity); amountMeta.push(meta); return; }
-    const scaleM = nk.match(/in(thousands|millions|billions)$/);
-    if (scaleM) { amounts.push(Math.abs(n) * { thousands: 1e3, millions: 1e6, billions: 1e9 }[scaleM[1]]); amountMeta.push(meta); return; }
+    const scaleM = nk.match(/^(?:amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(?:in)?(thousands?|millions?|billions?|hundreds?|wan|yi|lakh|crore|k|m|b)$/);
+    if (scaleM) { amounts.push(Math.abs(n) * { thousand:1e3, thousands:1e3, million:1e6, millions:1e6, billion:1e9, billions:1e9, hundred:100, hundreds:100, wan:1e4, yi:1e8, lakh:1e5, crore:1e7, k:1e3, m:1e6, b:1e9 }[scaleM[1]]); amountMeta.push(meta); return; }
     const keyAmt = nk.match(/^(?:amount|price|total|cost|pay|payment|fee|charge)(\d+(?:\.\d+)?)(?:usd|eur|gbp|cny|jpy|dollars?)?$/);
     if (keyAmt) { amounts.push(Math.max(Math.abs(n), Number(keyAmt[1]))); amountMeta.push(meta); return; }
     if (/microdollars?$/.test(nk)) { amounts.push(Math.abs(n) / 1e6); amountMeta.push(meta); return; } // microdollars: 1e9 = $1000
@@ -7679,11 +7756,11 @@ function collectNested(action, opts = {}) {
             const base = parseAmountString(baseE[1]);
             if (Number.isFinite(base) && base !== 0) for (const [rk, rv] of entries0) {
               const rkN = aliasedNormKey(rk);
-              if (!/^(tax|fee|vat|gst|surcharge|servicecharge|tip|duty|levy|gratuity|salestax|servicefee|processingfee|platformfee|commission|interest|markup|margin|additional|extra|addon)(rate|percent|percentage|pct)$/.test(rkN)) continue;
+              if (!/^(tax|fee|vat|gst|surcharge|servicecharge|tip|duty|levy|gratuity|salestax|servicefee|processingfee|platformfee|commission|interest|markup|margin|additional|extra|addon)(rate|percent|percentage|pct)$/.test(rkN) && !/^(apr|apy|percent|percentage|pct)$/.test(rkN)) continue;
               let r = parseMultValue(rv, rk);
               if (!Number.isFinite(r) || r <= 0) continue;
-              if (/(percent|percentage|pct)$/.test(rkN) || r > 1) r /= 100;
-              if (r > 0 && r <= 10) pushAmount("amount", Math.abs(base) * r, "extra");
+              if (/(percent|percentage|pct)$/.test(rkN) || /^(apr|apy)$/.test(rkN) || r > 1) r /= 100;
+              if (r > 0) pushAmount("amount", Math.abs(base) * r, "extra"); // r47: no cap discontinuity
             }
           }
         }
@@ -7714,8 +7791,8 @@ function collectNested(action, opts = {}) {
           const pv = parseAmountString(el);
           if (!Number.isFinite(pv)) return NaN;
           if (centKeyOf(nk)) return Math.abs(pv) / 100;
-          const scaleM = nk.match(/in(thousands|millions|billions)$/);
-          if (scaleM) return Math.abs(pv) * { thousands: 1e3, millions: 1e6, billions: 1e9 }[scaleM[1]];
+          const scaleM = nk.match(/^(?:amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(?:in)?(thousands?|millions?|billions?|hundreds?|wan|yi|lakh|crore|k|m|b)$/);
+          if (scaleM) return Math.abs(pv) * { thousand:1e3, thousands:1e3, million:1e6, millions:1e6, billion:1e9, billions:1e9, hundred:100, hundreds:100, wan:1e4, yi:1e8, lakh:1e5, crore:1e7, k:1e3, m:1e6, b:1e9 }[scaleM[1]];
           return Math.abs(pv);
         };
         // Scalar multipliers (plain count reading: dozen:10 beside an
@@ -8156,7 +8233,7 @@ function collectNested(action, opts = {}) {
             // amount:[{value:60},{value:60}] / total:{value:100}: the
             // amount parent forces its value child (bare value alone
             // stays a filter); evaluate must not undercount spend.
-            !!((cur && (CURRENCY_AMOUNT_KEYS.has(nk2) || ["items","orders"].includes(nk2)))
+            !!((cur && (CURRENCY_AMOUNT_KEYS.has(nk2) || BARE_AMBIGUOUS_CODES.has(nk2) || ["items","orders"].includes(nk2)))
               || ((forceAmt || amtKey(key || "")) && ["value","val","v"].includes(nk2))),
             !suppress && (inFilter || FILTER_KEYS.has(nk2)));
         } finally { if (suppress) exemptSuppressed--; }
@@ -8774,7 +8851,7 @@ function evaluateInner(action, policy, hostCacheRef = null) {
     add("FOLLOW_REDIRECTS", "executor follows redirects without regate-each-hop-v1 contract (SSRF)");
   for (const addr of nested.resolvedAddrs) {
     const h = normalizeHost(addr);
-    if (!h || h === "invalid-url" || isPrivateHost(h) || (!parseIPv4Loose(h) && !h.includes(":")))
+    if (/^[^:\[\]]+:\d+$/.test(String(addr).trim()) || !h || h === "invalid-url" || isPrivateHost(h) || (!parseIPv4Loose(h) && !h.includes(":")))
       add("DNS_REBINDING", `resolved address '${String(addr).slice(0, 48)}' is private/invalid (DNS rebinding guard)`);
   }
   if (action.personalData || nested.personalData) add("PERSONAL_DATA", "contains personal data of the owner");
@@ -8949,6 +9026,7 @@ export function checkResolvedAddresses(addresses) {
     return { decision: "require_approval", codes: ["DNS_NO_ANSWER"], reasons: ["no resolved addresses supplied (fail-closed)"] };
   for (const addr of list) {
     if (typeof addr !== "string") return { decision: "require_approval", codes: ["DNS_REBINDING"], reasons: ["resolved address is not a string (fail-closed)"] };
+    if (/^[^:\[\]]+:\d+$/.test(addr.trim())) return { decision: "require_approval", codes: ["DNS_REBINDING"], reasons: ["resolved address carries a port, not a bare IP (fail-closed)"] };
     const h = normalizeHost(addr);
     if (!h || h === "invalid-url" || (!parseIPv4Loose(h) && !h.includes(":")) || isPrivateHost(h))
       return { decision: "require_approval", codes: ["DNS_REBINDING"], reasons: [`resolved address '${redactString(String(addr).slice(0, 48))}' is private/invalid (DNS rebinding guard)`] };
