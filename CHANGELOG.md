@@ -1,5 +1,14 @@
 # Changelog
 
+## Round 48 (2026-12-24)
+- Audit fragment shards: short (6-11 char), lowercase+digit, secret-as-keys, and cross-entry token shards now blank the stored payload (head shard already in chain remains documented residual).
+- SSRF embedded IP anywhere: dotted/dashed quad at any label offset, short 127.1 form, single-number dec/hex/octal address labels, reversed in-addr.arpa.
+- Sensitive path singular/plural parity (customer/employee/user/wallet/seed/mnemonic).
+- Amount scale variants: tens/dozens/gross/lakhs/crores/qian/bai/shi/trillions and scale+currency compounds (amountThousandUsd, amountUsdK).
+- Preliminary fixes verified: confusable sigma, jwt/psk/identity key tokens, KV ;/& terminator, semantic-empty merge partner, currency plurals.
+- Tests 598 -> 603 (test/dig-round48-20261224.test.js, 5 tests).
+
+
 ## Unreleased — round 47 hunters A/B/C
 - Amount: coin-name units (bitcoin/ethereum/ether/solana/cardano/tether/gold/points...) unknown-unit Infinity, scale-suffix keys (amountThousands/amountK/amountM/amountWan...), percentage add-on cap discontinuity removed (taxRate:5000 counts, apr/apy/percent generic), multiplier plurals (fortnights/households/...), currency-sibling forces ambiguous crypto codes (dai+USD), checkout/membership/etc amount nouns, *Premium suffix.
 - Identity: single-word name verbs (drain/push/clone/commit/rollback/provision/scale/airdrop/authenticate/onboard/unfollow/passwd/iptables...) hold. Sensitive paths: dotless/segment-order forms (npmrc, secrets/config, customers.sql, env.txt), identity/finance/HR/medical/history equivalents, Chinese sensitive path words, bare globs (*.csv).

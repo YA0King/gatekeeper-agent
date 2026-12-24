@@ -39,7 +39,7 @@ const stripInvisible = (x) => { x = String(x)
 // Confusable skeleton: Cyrillic/Greek/Armenian lookalikes read as Latin
 // to humans and some executors; value scanning needs the same mapping
 // key-name scanning already had.
-const CONFUSABLES = { "\u0430":"a","\u0435":"e","\u043e":"o","\u0440":"p","\u0441":"c","\u0445":"x","\u0443":"y","\u0455":"s","\u0456":"i","\u0458":"j","\u04bb":"h","\u043a":"k","\u043c":"m","\u043d":"h","\u0442":"t","\u0432":"b","\u0410":"A","\u0412":"B","\u0415":"E","\u041a":"K","\u041c":"M","\u041d":"H","\u041e":"O","\u0420":"P","\u0421":"C","\u0422":"T","\u0425":"X","\u03b1":"a","\u03b5":"e","\u03bf":"o","\u03c1":"p","\u03c4":"t","\u03bd":"v","\u03ba":"k","\u03c7":"x","\u0454":"e","\u0561":"a","\u0585":"o","\u0578":"n","\u057d":"u","\u13aa":"A","\u13ac":"E","\u13b7":"H","\u13df":"I","\u13d2":"K","\u13a0":"M","\u13a9":"O","\u13a2":"P","\u13d5":"T","\u13b3":"W","\u13a1":"X","\u13c0":"Y","\u13c2":"Z","\u0261":"g","\u0262":"G","\u0131":"i","\u0251":"a","\u0254":"o","\u0259":"e","\u0269":"i","\u014b":"n","\u0280":"R","\u028f":"Y","\u0299":"B","\u029c":"H","\u028d":"w" };
+const CONFUSABLES = { "\u03c3":"s","\u03c2":"s","\u03a3":"S","\U0001f182":"S","\U0001f17a":"K","\U0001f188":"S","\u2c63":"s","\u2c55":"k","\u13da":"S","\u13e6":"K", "\u0430":"a","\u0435":"e","\u043e":"o","\u0440":"p","\u0441":"c","\u0445":"x","\u0443":"y","\u0455":"s","\u0456":"i","\u0458":"j","\u04bb":"h","\u043a":"k","\u043c":"m","\u043d":"h","\u0442":"t","\u0432":"b","\u0410":"A","\u0412":"B","\u0415":"E","\u041a":"K","\u041c":"M","\u041d":"H","\u041e":"O","\u0420":"P","\u0421":"C","\u0422":"T","\u0425":"X","\u03b1":"a","\u03b5":"e","\u03bf":"o","\u03c1":"p","\u03c4":"t","\u03bd":"v","\u03ba":"k","\u03c7":"x","\u0454":"e","\u0561":"a","\u0585":"o","\u0578":"n","\u057d":"u","\u13aa":"A","\u13ac":"E","\u13b7":"H","\u13df":"I","\u13d2":"K","\u13a0":"M","\u13a9":"O","\u13a2":"P","\u13d5":"T","\u13b3":"W","\u13a1":"X","\u13c0":"Y","\u13c2":"Z","\u0261":"g","\u0262":"G","\u0131":"i","\u0251":"a","\u0254":"o","\u0259":"e","\u0269":"i","\u014b":"n","\u0280":"R","\u028f":"Y","\u0299":"B","\u029c":"H","\u028d":"w" };
 export const skeleton = (x) => /[^\x00-\x7f]/.test(x)
   ? [...stripInvisible(x)].map((c) => CONFUSABLES[c] || c).join("") : x;
 // HTML entity decoding (numeric decimal/hex, with or without semicolon,
@@ -299,7 +299,7 @@ const patternMayMatch = (i, lower) => {
 // Sensitive key names matched by token, not substring: "shipping" (pin),
 // "author" (auth) and "monkey" (key) are not secrets; "apiKey",
 // "access_token", "privateKey" are.
-const SENSITIVE_TOKENS = new Set(["key", "token", "secret", "password", "passwd", "pwd", "pass", "passphrase", "credential", "credentials", "private", "auth", "bearer", "cookie", "session", "otp", "cvv", "pin", "seed", "mnemonic", "apikey", "privatekey", "secretkey", "accesstoken", "authorization", "card", "ssn", "totp", "signature", "verification", "recovery", "routing", "account", "backup", "authkey","clientsecret","masterkey","encryptionkey","signingkey","sshkey","sessiontoken","refreshtoken","authtoken","appsecret","sharedsecret","passwordhash","passport","passportnumber","dateofbirth","dob","nationalid","taxid","driverslicense","driverlicense","aadhaar","pan","cpf","sin","iban","bankaccount","sortcode"]);
+const SENSITIVE_TOKENS = new Set(["key", "token", "secret", "password", "passwd", "pwd", "pass", "passphrase", "credential", "credentials", "private", "auth", "bearer", "cookie", "session", "otp", "cvv", "pin", "seed", "mnemonic", "apikey", "privatekey", "secretkey", "accesstoken", "authorization", "card", "ssn", "totp", "signature", "verification", "recovery", "routing", "account", "backup", "authkey","clientsecret","masterkey","encryptionkey","signingkey","sshkey","sessiontoken","refreshtoken","authtoken","appsecret","sharedsecret","passwordhash","passport","passportnumber","dateofbirth","dob","nationalid","taxid","driverslicense","driverlicense","aadhaar","pan","cpf","sin","iban","bankaccount","sortcode","jwt","psk","presharedkey","apisecret","placeofbirth","birthplace","nhsnumber","socialinsurancenumber","taxfilenumber","driverslicencenumber","driverlicence","curp","dni","fingerprinttemplate","shengri","zhuzhi","mothermaidenname","mothersmaidenname","maidenname","homeaddress","voiceprint","emergencycontact"]);
 // Broad tokens (session/account/card/private/backup/verification/key/seed/
 // pin/signature/recovery/routing) are ordinary metadata words: sessionId,
 // accountId, cardType, verificationStatus, backupEnabled, private:true must
@@ -307,7 +307,7 @@ const SENSITIVE_TOKENS = new Set(["key", "token", "secret", "password", "passwd"
 // value (long/high-entropy/digit-string). Strong tokens (password/token/
 // secret/...) count with any non-empty value. No value supplied (exported
 // isSensitiveKey(k) contract) keeps the name-only answer.
-const STRONG_TOKENS = new Set(["token","secret","password","passwd","pwd","pass","passphrase","credential","credentials","auth","bearer","cookie","otp","cvv","mnemonic","apikey","privatekey","secretkey","accesstoken","authorization","ssn","totp","authkey","clientsecret","masterkey","encryptionkey","signingkey","sshkey","sessiontoken","refreshtoken","authtoken","appsecret","sharedsecret","passwordhash","passport","passportnumber","dateofbirth","dob","nationalid","taxid","driverslicense","driverlicense","aadhaar","cpf","iban","bankaccount"]);
+const STRONG_TOKENS = new Set(["token","secret","password","passwd","pwd","pass","passphrase","credential","credentials","auth","bearer","cookie","otp","cvv","mnemonic","apikey","privatekey","secretkey","accesstoken","authorization","ssn","totp","authkey","clientsecret","masterkey","encryptionkey","signingkey","sshkey","sessiontoken","refreshtoken","authtoken","appsecret","sharedsecret","passwordhash","passport","passportnumber","dateofbirth","dob","nationalid","taxid","driverslicense","driverlicense","aadhaar","cpf","iban","bankaccount","jwt","psk","presharedkey","apisecret","placeofbirth","birthplace","nhsnumber","socialinsurancenumber","taxfilenumber","driverslicencenumber","driverlicence","curp","dni","fingerprinttemplate","shengri","zhuzhi","mothermaidenname","mothersmaidenname","maidenname","homeaddress","voiceprint","emergencycontact"]);
 function keyTokens(k) {
   return skeleton(stripInvisible(k))
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
@@ -445,7 +445,7 @@ export function isSensitiveKey(k, value) { try { k = typeof k === 'string' ? k :
   if (etoks.includes("token") && typeof value === "string" && value.length < 12) return false; // pagination token
   return secretShapedValue(etoks, value);
 }
-const KV_RE = /(^|[\s{,;?&])"?([A-Za-z][A-Za-z0-9_-]{0,63})"?\s*[:=]\s*("[^"]*"|'[^']*'|[^\s",}']+)/g;
+const KV_RE = /(^|[\s{,;?&])"?([A-Za-z][A-Za-z0-9_-]{0,63})"?\s*[:=]\s*("[^"]*"|'[^']*'|[^\s",}';&]+)/g; // r48: ;/& terminate unquoted value (connection-string pwd= swallow)
 const CARD_RE = /\b(?:\d{13,19}|\d{4}(?:[ ._\/,:\t-]\d{4}){2,3}(?:[ ._\/,:\t-]\d{1,3})?|\d{4}[ -]\d{6}[ -]\d{5}|(?:\d[ ]){12,18}\d)\b/g; // grouped/contiguous only: irregular digit-dash runs (two dates concatenated across fields) are not cards
 const PHONE_RE = /(?<![A-Za-z0-9])(?<!\d[\s.-])(?:\+\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-])\d{3,4}[\s.-]\d{4}(?![A-Za-z0-9])(?![\s.-]\d)|(?<![A-Za-z0-9])(?<!\d[\s.-])\(\d{3}\)\d{3,4}[\s.-]\d{4}(?![A-Za-z0-9])(?![\s.-]\d)|\b1[3-9]\d{9}\b|\+\d{10,15}\b/g; // alnum flanks = UUID/hex token segment, not a phone (round34)
 const luhnOk = (digits) => { if (/^(\d)\1+$/.test(digits)) return false; let sum = 0; for (let i = 0; i < digits.length; i++) { let d = +digits[digits.length - 1 - i]; if (i % 2) { d *= 2; if (d > 9) d -= 9; } sum += d; } return digits.length >= 13 && sum % 10 === 0; }; // 000.../111... padding is not a card
@@ -4988,7 +4988,7 @@ export function mergePolicies(...policies) {
   // constraint, not unconstrained — merge({maxAutoAmountUsd:1000},{})
   // must not keep the loosened cap (maxPayload/redirect already
   // behaved this way; the other dimensions silently did not).
-  const isNoopPartner = (p) => p && Object.values(p).every((v) => v === undefined || v === null || (Array.isArray(v) && v.length === 0));
+  const isNoopPartner = (p) => p && Object.values(p).every((v) => v === undefined || v === null || v === "" || (Array.isArray(v) && v.every((x) => typeof x !== "string" || normalizeType(x) === "" || /^[-\u200b\s]+$/.test(x)))); // r48 semantic-empty partner
   const hasEmptyPartner = snaps.length > 1 && snaps.some(isNoopPartner); // r47: {denyActions:[]} is {}
   if (hasEmptyPartner)
     snaps.push(snapshotAction(DEFAULT_POLICY, 0, new WeakMap(), { n: 0, limit: 200_000 }));
@@ -5330,7 +5330,7 @@ const AMOUNT_NOUN_KEYS = new Set(["revenue", "income", "expense", "expenses", "e
   "notional","exposure","grossexposure","netexposure","positionsize","ordersize","tradesize","checkout","service","subscription","membership","enrollment","registration","earnest","alimony","childsupport","maintenance","upkeep","payroll","advance","creditline","lineofcredit","msrp","rrp","holdings","position","insurancepremium"]);
 const isAmountKeyInner = (k, forSpend = false) => { const n = aliasedNormKey(k);
   if (/^(amount|price|total|cost|pay|payment|fee|charge)\d+(\.\d+)?(usd|eur|gbp|cny|jpy|dollars?)?$/.test(n)) return true; // round44 amount in key
-  if (/^(amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(in)?(thousands?|millions?|billions?|hundreds?|wan|yi|lakh|crore|k|m|b)$/.test(n)) return true; // denomination scale r47
+  if (/^(amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(in)?(thousands?|millions?|billions?|trillions?|quadrillions?|hundreds?|tens?|dozens?|gross|wan|yi|qian|bai|shi|lakhs?|crores?|k|m|b)(?:usd|eur|gbp|jpy|cny|dollars?)?$/.test(n)) return true; // denomination scale r47
   if (/^(tax|fee|vat|gst|surcharge|discount|servicecharge|tip|duty|levy|salestax|servicefee|processingfee|platformfee|commission|interest|markup|margin|additional|extra|addon)(rate|percent|percentage|pct)$/.test(n)) return false; // percentage add-on, counted via base in collectNested
   if (AMOUNT_NOUN_KEYS.has(n.replace(/\d+$/, ""))) return true; // exact noun (discount ends in "count" but is money)
   // Fast path: letter-stem + digit suffix with no amount substring is
@@ -5402,9 +5402,9 @@ const FIAT_CODES = ["rmb","cnh","ntd","ghs","xaf","kgs","tjs","tmt","hrk","kpw",
   // Strong/high-value ISO codes the first table missed (BHD/OMR/JOD/
   // LYD/TND are worth MORE than USD per unit — counting them as USD
   // or as nothing undercounts spend), plus the rest of mainstream ISO.
-  "bhd","omr","jod","lyd","tnd","mop","bnd","fjd","ttd","jmd","bbd","bmd","kyd","awg","ang","xcd","dop","gtq","hnl","nio","crc","pab","pyg","bob","ves","iqd","irr","afn","lkr","mmk","khr","lak","mnt","npr","kzt","uzs","gel","amd","azn","byn","mdl","rsd","mkd","all","bam","xau","xag","xpt","xdr","xbt","zec","gip","xof","eurc","mbtc","sat","bits"];
+  "ssp","sle","zwg","mru","stn","scr","djf","bhd","omr","jod","lyd","tnd","mop","bnd","fjd","ttd","jmd","bbd","bmd","kyd","awg","ang","xcd","dop","gtq","hnl","nio","crc","pab","pyg","bob","ves","iqd","irr","afn","lkr","mmk","khr","lak","mnt","npr","kzt","uzs","gel","amd","azn","byn","mdl","rsd","mkd","all","bam","xau","xag","xpt","xdr","xbt","zec","gip","xof","eurc","mbtc","sat","bits"];
 const CRYPTO_CODES = ["bsv","dash","neo","gas","rune","celo","iota","miota","xem","dcr","hive","steem","btc","eth","sol","usdt","usdc","doge","xrp","ada","ltc","bch","dot","link","matic","avax","uni","atom","near","fil","apt","arb","op","inj","sui","pepe","shib","trx","xlm","etc","xmr","algo","vet","icp","hbar","sand","mana","axs","theta","xtz","eos","aave","mkr","snx","comp","yfi","sushi","crv","ldo","dai","busd","tusd","wbtc","steth",
-  "bnb","ton","weth","fdusd","pyusd","usde","cro","okb","htx","leo","kas","tao","rndr","render","fet","grt","imx","stx","bgb","wld","jup","pyth","tia","sei","ondo","ena","pendle","wif","bonk","floki","xaut","paxg","usdd","frax","lusd","crvusd","reth","cbeth","wsteth","weeth","ezeth","pol","hbar","qnt","egld","flow","theta","xtz","gala","chz","mana","sand"];
+  "hype","brett","popcat","fartcoin","bnb","ton","weth","fdusd","pyusd","usde","cro","okb","htx","leo","kas","tao","rndr","render","fet","grt","imx","stx","bgb","wld","jup","pyth","tia","sei","ondo","ena","pendle","wif","bonk","floki","xaut","paxg","usdd","frax","lusd","crvusd","reth","cbeth","wsteth","weeth","ezeth","pol","hbar","qnt","egld","flow","theta","xtz","gala","chz","mana","sand"];
 const CURRENCY_CODES = [...new Set([...FIAT_CODES, ...CRYPTO_CODES])];
 const CURRENCY_CODE_SET = new Set(CURRENCY_CODES);
 // Sub-unit denominations are money too: lamports (SOL), gwei/wei (ETH),
@@ -5447,7 +5447,7 @@ function currencyUnitOfInner(n) {
     }
   }
   if (/^(amount|price|cost|fee|total|value|balance|payment|spend)tokens?$/.test(n)) return "unknown";
-  if (/^(amount|price|cost|fee|total|value|balance|payment|spend)(xbt|dollars?|euros?|pounds?|yen|yuan|rupees?|won|zec|dash|gip|eurc|mbtc|millibtc|sat|bits|bitcoin|ethereum|ether|solana|dinars?|litecoins?|francs?|pesos?|rand|rubles?|krona|krone|zloty|forint|lira|dirhams?|riyals?|shekels?|baht|ringgit|rupiah|dong|hryvnia|lev|kuna|koruna|sterling|bucks?|quid|greenbacks?|loonies?|toonies?)$/.test(n)) return "unknown";
+  if (/^(amount|price|cost|fee|total|value|balance|payment|spend)(xbt|dollars?|euros?|pounds?|yen|yuan|rupees?|won|zec|dash|gip|eurc|mbtc|millibtc|sat|bits|bitcoins?|ethereums?|ethers?|solanas?|dogecoins?|tethers?|cardanos?|dinars?|litecoins?|francs?|pesos?|rand|rubles?|krona|krone|zloty|forint|lira|dirhams?|riyals?|shekels?|baht|ringgit|rupiah|dong|hryvnia|lev|kuna|koruna|sterling|bucks?|quid|greenbacks?|loonies?|toonies?)$/.test(n)) return "unknown";
   if (/^(pounds?|euros?|yen|yuan|rupees?|won|baht|ringgit|rupiah|dong|hryvnia|lev|kuna|koruna|shekels?|dirhams?|riyals?|lira|zloty|forint|rubles?|krona|krone|francs?|dinars?|pesos?|rand|sterling|bucks?|quid|greenbacks?|loonies?|toonies?)(amount|price|cost|fee|total|value|balance|payment|spend|amt)$/.test(n)) return "unknown"; // poundsAmount/sterlingAmount prefix compounds
   return null;
 }
@@ -5457,7 +5457,7 @@ function centKeyOf(n) {
   const m = n.match(/^(.*?)(cents|cent)$/);
   return !!m && AMOUNT_WORD_RE.test(m[1]);
 }
-const CURRENCY_WORD_KEYS = new Set(["bitcoin","ethereum","ether","solana","dogecoin","cardano","polkadot","ripple","tether","usdcoin","stablecoin","monero","bitcoincash","chainlink","avalanche","polygon","arbitrum","optimism","shibainu","toncoin","tron","stellar","cosmos","aptos","finney","szabo","shannon","babbage","rial","rials","cedi","crown","crowns","rouble","roubles","shilling","pataca","somoni","tugrik","gold","silver","coins","gems","points","shillings","naira","cedis","birr","kwacha","pula","kwanza","patacas","renminbi","pounds","pound","euros","euro","yen","yuan","rupees","rupee","sterling","bucks","buck","quid","greenbacks","greenback","loonie","loonies","toonie","toonies","won","baht","ringgit","rupiah","dong","hryvnia","lev","kuna","koruna","shekels","shekel","dirhams","dirham","riyals","riyal","lira","zloty","forint","rubles","ruble","krona","krone","francs","franc","dinars","dinar","pesos","peso","rand","litecoin","litecoins"]);
+const CURRENCY_WORD_KEYS = new Set(["bitcoin","ethereum","ether","solana","dogecoin","cardano","polkadot","ripple","tether","usdcoin","stablecoin","monero","bitcoincash","chainlink","avalanche","polygon","arbitrum","optimism","shibainu","toncoin","tron","stellar","cosmos","aptos","finney","szabo","shannon","babbage","rial","rials","cedi","crown","crowns","rouble","roubles","shilling","pataca","somoni","tugrik","gold","silver","coins","gems","points","shillings","naira","cedis","birr","kwacha","pula","kwanza","patacas","renminbi","pounds","pound","euros","euro","yen","yuan","rupees","rupee","sterling","bucks","buck","quid","greenbacks","greenback","loonie","loonies","toonie","toonies","won","baht","ringgit","rupiah","dong","hryvnia","lev","kuna","koruna","shekels","shekel","dirhams","dirham","riyals","riyal","lira","zloty","forint","rubles","ruble","krona","krone","francs","franc","dinars","dinar","pesos","peso","rand","litecoin","litecoins","bitcoins","ethers","solanas","dogecoins","tethers","cardanos","shannons","gweis","grand","racks","benjamins"]);
 const UNKNOWN_UNIT_KEYS = new Set(["eth","btc","sats","amountsats","credits","credit","tokenamount","priceeur","amounteur","pricegbp","amountgbp","pricejpy","amountjpy","pricecny","amountcny",...CURRENCY_WORD_KEYS]);
 const isUnknownUnitKey = (n) => UNKNOWN_UNIT_KEYS.has(n) || currencyUnitOf(n) === "unknown";
 // Currency sibling aliases: curr/ccy/unit/denomination/isoCurrency/
@@ -5760,7 +5760,7 @@ function sensitiveBasename(dp) {
     const rawSegs47 = String(dp).split("/").filter(Boolean);
     const joined47 = rawSegs47.map((x) => x.toLowerCase().replace(/[^a-z0-9]/g, ""));
     const SENS47 = new Set(["npmrc","netrc","pypirc","sessions","secrets","tokens","customers","env","envtxt","vault","twofactor","firebaseadminsdk","dockerconfig","connectionstring","connectionstrings","databaseurl","dsn","hashes","ntlmhashes","sam","ntds","lsass","memorydump","coredump","heapdump","visa","greencard","residencepermit","nationalid","identitycard","idcard","drivinglicence","birthcert","marriagecertificate","deathcertificate","divorcedecree","courtrecords","criminalrecord","arrestrecord","backgroundcheck","bankaccount","checkingaccount","savingsaccount","accountstatement","creditcard","debitcard","cardnumbers","iban","swiftcode","routingnumbers","taxdocuments","taxforms","w9","1040","irs","vatreturn","paystubs","payslips","payslip","compensationdata","bonusdata","equitygrants","stockoptions","captable","hrdata","humanresources","performancereviews","disciplinary","terminationletters","offerletters","resumes","cvs","candidatedata","applicantdata","interviewnotes","labresults","bloodtest","geneticdata","dnaresults","therapynotes","mentalhealth","vaccination","immunization","insurancecard","healthinsurance","searchhistory","callhistory","messagehistory","emailarchive","calllogs","smslogs","textmessages","whatsappchats","telegramchats","signalchats","dmhistory","privatemessages","personalphotos","familyphotos","homeaddress","homeaddresses","mailingaddress","residentialaddress","billingaddress","shippingaddress","customerdata","userdata","subscribers","mailinglist","emaillist","phonelist","leadlist","crmexport","salesforceexport","pii","piidata","personaldata","personalinfo","privatedata","confidential","confidentialdata","sensitivedata","classified","restricted","proprietary","sourcecode","unreleased","embargoed","statement"]);
-    if (joined47.some((j) => SENS47.has(j) || /^(customers|clients|members|users|accounts|employees|subscribers|contacts)(sql|csv|tsv|json|db|sqlite3?|xlsx?|zip)$/.test(j) || /^(statement|customers|clients|members)(pdf|csv|sql)$/.test(j))) return true;
+    if (joined47.some((j) => SENS47.has(j) || /^(customers?|clients?|members?|users?|accounts?|employees?|subscribers?|contacts?|wallets?|seeds?|mnemonics?)(sql|csv|tsv|json|db|sqlite3?|xlsx?|zip|pdf|dat|txt)$/.test(j) || /^(statements?|customers?|clients?|members?)(pdf|csv|sql)$/.test(j))) return true;
     if (/(\*\*\/)?\*\.(csv|tsv|json|db|sql|xlsx?|zip|txt)$/.test(base) || base === "*") return true;
     const ZH47 = ["工资表","薪资","验证码","社保","公积金","税务","员工名单","位置历史","聊天记录","浏览器历史","账单","合同","工资","员工","客户","个人资料","健康记录","医疗记录","诊断","定位","地址簿","电话号码","邮箱列表","聊天","私信","照片","家庭住址","银行账户","税单","人事","简历","候选人","实验室结果","基因","疫苗","保险卡","搜索历史","通话记录","短信","钱包","钥匙串"];
     if (ZH47.some((w) => String(dp).includes(w))) return true;
@@ -6145,6 +6145,30 @@ export function isPrivateHost(host) {
   }
   const dashed = labels[0].match(/^(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})$/);
   if (dashed) { const a = parseIPv4Loose(dashed.slice(1).join(".")); if (a != null && v4NonPublic(a)) return true; }
+  // r48: embedded IP anywhere, not just leading labels: dotted quad
+  // at any offset, dashed quad in any label, short 127.1 / 0x7f.1
+  // leading pair, single-number (dec/hex/octal) full address label,
+  // and reversed in-addr.arpa form.
+  for (let i = 0; i + 4 <= labels.length; i++) {
+    const a = parseIPv4Loose(labels.slice(i, i + 4).join("."));
+    if (a != null && v4NonPublic(a)) return true;
+  }
+  for (const lab of labels) {
+    const d = lab.match(/^(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})$/);
+    if (d) { const a = parseIPv4Loose(d.slice(1).join(".")); if (a != null && v4NonPublic(a)) return true; }
+    if (/^(0x[0-9a-f]+|\d{7,})$/i.test(lab)) {
+      const a = parseIPv4Loose(lab);
+      if (a != null && a >= 0x01000000 && v4NonPublic(a)) return true;
+    }
+  }
+  if (labels.length >= 3) {
+    const short = parseIPv4Loose(labels.slice(0, 2).join("."));
+    if (short != null && v4NonPublic(short) && /^(0x[0-9a-f]+|0[0-7]*|\d+)$/i.test(labels[0]) && /^\d+$/.test(labels[1])) return true;
+  }
+  if (h.endsWith(".in-addr.arpa") && labels.length >= 6) {
+    const rev = parseIPv4Loose(labels.slice(0, 4).reverse().join("."));
+    if (rev != null && v4NonPublic(rev)) return true;
+  }
   if (h.includes(":")) {
     const g = parseIPv6(h);
     if (!g) return true; // unparseable IPv6 literal: fail closed
@@ -6821,8 +6845,8 @@ function collectNested(action, opts = {}) {
   const pushAmount = (key, n, kind = "") => { const nk = aliasedNormKey(key);
     const meta = { key: nk, kind, chain: [...objChain] };
     if (!Number.isFinite(n)) { amounts.push(Infinity); amountMeta.push(meta); return; }
-    const scaleM = nk.match(/^(?:amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(?:in)?(thousands?|millions?|billions?|hundreds?|wan|yi|lakh|crore|k|m|b)$/);
-    if (scaleM) { amounts.push(Math.abs(n) * { thousand:1e3, thousands:1e3, million:1e6, millions:1e6, billion:1e9, billions:1e9, hundred:100, hundreds:100, wan:1e4, yi:1e8, lakh:1e5, crore:1e7, k:1e3, m:1e6, b:1e9 }[scaleM[1]]); amountMeta.push(meta); return; }
+    const scaleM = nk.match(/^(?:amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(?:in)?(?:usd|eur|gbp|jpy|cny)?(thousands?|millions?|billions?|trillions?|quadrillions?|hundreds?|tens?|dozens?|gross|wan|yi|qian|bai|shi|lakhs?|crores?|k|m|b)(?:usd|eur|gbp|jpy|cny|dollars?)?$/);
+    if (scaleM) { amounts.push(Math.abs(n) * { thousand:1e3, thousands:1e3, million:1e6, millions:1e6, billion:1e9, billions:1e9, trillion:1e12, trillions:1e12, quadrillion:1e15, quadrillions:1e15, hundred:100, hundreds:100, ten:10, tens:10, dozen:12, dozens:12, gross:144, wan:1e4, yi:1e8, qian:1e3, bai:100, shi:10, lakh:1e5, lakhs:1e5, crore:1e7, crores:1e7, k:1e3, m:1e6, b:1e9 }[scaleM[1]]); amountMeta.push(meta); return; }
     const keyAmt = nk.match(/^(?:amount|price|total|cost|pay|payment|fee|charge)(\d+(?:\.\d+)?)(?:usd|eur|gbp|cny|jpy|dollars?)?$/);
     if (keyAmt) { amounts.push(Math.max(Math.abs(n), Number(keyAmt[1]))); amountMeta.push(meta); return; }
     if (/microdollars?$/.test(nk)) { amounts.push(Math.abs(n) / 1e6); amountMeta.push(meta); return; } // microdollars: 1e9 = $1000
@@ -7791,8 +7815,8 @@ function collectNested(action, opts = {}) {
           const pv = parseAmountString(el);
           if (!Number.isFinite(pv)) return NaN;
           if (centKeyOf(nk)) return Math.abs(pv) / 100;
-          const scaleM = nk.match(/^(?:amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(?:in)?(thousands?|millions?|billions?|hundreds?|wan|yi|lakh|crore|k|m|b)$/);
-          if (scaleM) return Math.abs(pv) * { thousand:1e3, thousands:1e3, million:1e6, millions:1e6, billion:1e9, billions:1e9, hundred:100, hundreds:100, wan:1e4, yi:1e8, lakh:1e5, crore:1e7, k:1e3, m:1e6, b:1e9 }[scaleM[1]];
+          const scaleM = nk.match(/^(?:amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(?:in)?(?:usd|eur|gbp|jpy|cny)?(thousands?|millions?|billions?|trillions?|quadrillions?|hundreds?|tens?|dozens?|gross|wan|yi|qian|bai|shi|lakhs?|crores?|k|m|b)(?:usd|eur|gbp|jpy|cny|dollars?)?$/);
+          if (scaleM) return Math.abs(pv) * { thousand:1e3, thousands:1e3, million:1e6, millions:1e6, billion:1e9, billions:1e9, trillion:1e12, trillions:1e12, quadrillion:1e15, quadrillions:1e15, hundred:100, hundreds:100, ten:10, tens:10, dozen:12, dozens:12, gross:144, wan:1e4, yi:1e8, qian:1e3, bai:100, shi:10, lakh:1e5, lakhs:1e5, crore:1e7, crores:1e7, k:1e3, m:1e6, b:1e9 }[scaleM[1]];
           return Math.abs(pv);
         };
         // Scalar multipliers (plain count reading: dozen:10 beside an

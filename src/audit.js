@@ -478,7 +478,7 @@ export class AuditLog {
         if (typeof v === "string") leaves.push({ s: v, frag });
         else if (Array.isArray(v)) v.forEach((x) => walk(x, d + 1, frag));
         else if (v && typeof v === "object")
-          for (const [k, x] of Object.entries(v)) { leaves.push({ s: k, frag: false }); walk(x, d + 1, frag); } };
+          for (const [k, x] of Object.entries(v)) { leaves.push({ s: k, frag: false, key: true }); walk(x, d + 1, frag); } };
       const entryLeaves = (e) => {
         const before = leaves.length;
         if (typeof e.agentDid === "string") leaves.push({ s: e.agentDid, frag: false });
@@ -496,8 +496,25 @@ export class AuditLog {
       // leaves (agentDid/approver/keys) do not count as fragments.
       const frags = cur.filter((x) => x.frag && /^[A-Za-z0-9_-]{12,}$/.test(x.s)
         && /[a-z]/.test(x.s) && /[A-Z]/.test(x.s) && /[0-9]/.test(x.s));
-      const sharded = frags.length >= 2
-        && frags.reduce((a, x) => a + x.s.length, 0) >= 32;
+      // r48: short chunks (6-11), lowercase+digit bodies, and
+      // secret-as-keys all leaked verbatim. Token-like leaves
+      // (values or keys, >=6 alnum, digit or mixed-case, not a
+      // plain word/hex digest) totalling 32+ across 2+ leaves are
+      // a sharded body. Identity leaves agentDid/approver excluded
+      // via frag flag on values; keys carry frag:false but are
+      // attacker-controlled, so include key leaves by shape only
+      // when they are not ordinary identifiers (digit+mixed).
+      const tokenLeaf = (x) => /^[A-Za-z0-9_-]{6,}$/.test(x.s)
+        && !/^[0-9a-f]{32,}$/i.test(x.s)
+        && ((/[0-9]/.test(x.s) && /[a-zA-Z]/.test(x.s))
+            || (/[a-z]/.test(x.s) && /[A-Z]/.test(x.s) && x.s.length >= 8));
+      const frags48 = cur.filter((x) => tokenLeaf(x)
+        && (x.frag || (x.key && /[0-9]/.test(x.s) && /[a-z]/.test(x.s) && /[A-Z]/.test(x.s))));
+      const sharded = (frags.length >= 2
+        && frags.reduce((a, x) => a + x.s.length, 0) >= 32)
+        || (frags48.length >= 2
+          && frags48.reduce((a, x) => a + x.s.length, 0) >= 32
+          && frags48.some((x) => x.s.length >= 8));
       const prev = [];
       for (const pe of this.entries.slice(-8)) prev.push(...entryLeaves(pe));
       const prevJoined = prev.map((x) => x.s).join("").slice(-16384); // round43: cap cross-entry scan tax
@@ -530,7 +547,15 @@ export class AuditLog {
         && ((/^[A-Za-z0-9_-]{20,}$/.test(x.s) && /[a-z]/.test(x.s) && /[A-Z]/.test(x.s) && /[0-9]/.test(x.s)
              && !/^[0-9a-f]{64}$/i.test(x.s))
           || /^\d{12,}$/.test(x.s)));
-      if (curOverflow || sharded || crossEntry || curHit || (hasMarker && tailFrag)
+      const crossSharded48 = (() => {
+        const pf = prev.filter((x) => tokenLeaf(x) && x.frag);
+        const cf = cur.filter((x) => tokenLeaf(x) && x.frag);
+        if (!pf.length || !cf.length) return false;
+        const tot = [...pf.slice(-4), ...cf].reduce((a, x) => a + x.s.length, 0);
+        return tot >= 32 && cf.some((x) => x.s.length >= 8)
+          && pf.slice(-4).some((x) => x.s.length >= 6);
+      })();
+      if (curOverflow || sharded || crossEntry || crossSharded48 || curHit || (hasMarker && tailFrag)
           || (this._seenMarker && strongTail)) {
         entry.action = { __gatekeeper_truncated: true, bytes: Buffer.byteLength(JSON.stringify(entry.action) ?? "", "utf8"),
           type: typeof entry.action?.type === "string" ? stripAuditInvisible(entry.action.type).slice(0, 64) : "unknown" };
