@@ -98,6 +98,27 @@ function approvalDigest(value) {
   return { bound: execBound, digest };
 }
 
+// Identity normalization shared by self-approval and per-agent quota
+// (r49 case, r50 percent-encoding / DID-URL suffix / tag chars):
+// every spelling of the same DID must land in one bucket.
+function normIdentityId(x) {
+  let s = String(x).trim();
+  // Decode to a fixed point (r50 round-2 mutations: double-encoded
+  // agent%2531, fullwidth ％31, encoded suffix agent1%23key1 all
+  // self-approved when decoding ran once, after suffix splitting).
+  for (let i = 0; i < 4; i++) {
+    const before = s;
+    s = s.normalize("NFKC")
+      .replace(/[\u{E0000}-\u{E0FFF}\u200b-\u200f\u2060-\u206f\ufeff\u00ad\u034f\u061c]/gu, "");
+    try { s = decodeURIComponent(s); }
+    catch { s = s.replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))); }
+    if (s === before) break;
+  }
+  s = s.split(/[#?;]/)[0]; // DID-URL fragment/query/params name the same DID
+  if (/^did:/i.test(s)) s = s.replace(/^(did:[^:]+:[^/]+)\/.*$/i, "$1").replace(/\/$/, "");
+  return skeleton(s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFKC")).toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
 export class ApprovalStore {
   // opts: { ttlMs, clockSkewMs, reserveTtlMs, now } — now is injectable for
   // tests; clockSkewMs is the tolerance window for node clock drift: a
@@ -146,10 +167,12 @@ export class ApprovalStore {
     this._established = new Map(); // agentDid -> seq, bounded LRU
     this._cohortCount = 0;
   }
+  _quotaKey(agentDid) { return normIdentityId(agentDid); }
   _countAgent(agentDid, delta) {
     if (!agentDid) return;
-    const n = (this._perAgent.get(agentDid) || 0) + delta;
-    if (n <= 0) this._perAgent.delete(agentDid); else this._perAgent.set(agentDid, n);
+    const k = this._quotaKey(agentDid);
+    const n = (this._perAgent.get(k) || 0) + delta;
+    if (n <= 0) this._perAgent.delete(k); else this._perAgent.set(k, n);
   }
   _delPending(id) { const p = this.pending.get(id); if (p) { this.pending.delete(id); this._countAgent(p.agentDid, -1); if (p.cohort) this._cohortCount--; } }
   _delReserved(id) { const r = this.reserved.get(id); if (r) { this.reserved.delete(id); this._countAgent(r.token.agentDid, -1); if (r.token.cohort) this._cohortCount--; } }
@@ -209,7 +232,7 @@ export class ApprovalStore {
         return "too many pending approvals (fail-closed)";
       if (cohort && this._cohortCount >= this._cohortCap())
         return "too many pending approvals from unestablished agents (fail-closed; established-agent reserve)";
-      if (storedDid && (this._perAgent.get(storedDid) || 0) >= Math.max(10, Math.ceil(this.maxPending / 10)))
+      if (storedDid && (this._perAgent.get(this._quotaKey(storedDid)) || 0) >= Math.max(10, Math.ceil(this.maxPending / 10)))
         return "too many pending approvals for this agent (fail-closed)";
       return null;
     };
@@ -260,7 +283,7 @@ export class ApprovalStore {
     // NFD + strip combining marks BEFORE skeleton/NFKC: "a\u0301gent"
     // NFKC-composes to "\u00e1gent" and the mark survives as a letter
     // that [^a-z0-9] then deletes, dodging the self-approval check.
-    const normId = (x) => skeleton(String(x).normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFKC")).toLowerCase().replace(/[^a-z0-9]/g, "");
+    const normId = normIdentityId; // r50: see normIdentityId
     if (p.agentDid && (p.agentDid === approverB.trim()
         || (normId(p.agentDid) && normId(p.agentDid) === normId(approverB))))
       return { ok: false, why: "agent cannot approve its own action (self-approval, alias-normalized)" };

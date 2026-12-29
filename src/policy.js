@@ -102,6 +102,7 @@ const SECRET_PATTERNS = [
   /\b[A-Za-z]{2}\d{2}[A-Za-z0-9]{11,30}\b/g,
   // Vendor token prefixes (round 9): each requires a long body so the
   // bare prefix in prose ("hf_ model", "fc- club") never matches.
+  /\b(?:django-insecure-|phc_|sdk-|sub-c-|fo1_|pa-)[A-Za-z0-9_-]{20,}\b/g, // r49 Django/PostHog/LaunchDarkly/PubNub/Fly/Voyage
   /\bgsk_[A-Za-z0-9]{20,}\b/g, // Groq
   /\br8_[A-Za-z0-9]{20,}\b/g, // Replicate
   /\bhf_[A-Za-z0-9]{20,}\b/g, // Hugging Face
@@ -208,7 +209,7 @@ const PATTERN_ANCHORS = [
   ["sk_", "rk_"], ["whsec_"], ["github_pat_"], ["lin_api_"], ["ntn_"], ["hvs."],
   null, ["age-secret"], ["xprv"], ["sig", "signature", "auth", "api", "token"],
   ["authorization"], ["cookie"], ["://"], ["@"], null, null,
-  ["gsk_"], ["r8_"], ["hf_"], ["pplx-"], ["tgp_"], ["sk"], ["key-"],
+  ["django-insecure-","phc_","sdk-","sub-c-","fo1_","pa-"], ["gsk_"], ["r8_"], ["hf_"], ["pplx-"], ["tgp_"], ["sk"], ["key-"],
   ["accountkey="], ["sharedaccesskey="], ["sbp_"], ["sb_secret_"],
   ["cfat_"], ["cfut_"], ["atatt"], ["atctt"], ["secret_"], ["pat"],
   ["sq0"], ["gocspx-"], ["dp."], ["sntrys_"], ["nra"], ["glsa_"],
@@ -416,6 +417,8 @@ export function isSensitiveKey(k, value) { try { k = typeof k === 'string' ? k :
     return [...new Set([t, stem, sing])];
   };
   const etoks = [...new Set(tokens.flatMap(expandTok))];
+  if (["phone","phonenumber","mobile","mobilenumber","telephone","telephonenumber","macaddress","ipaddress","salary","annualsalary","monthlysalary","compensation","dateofbirth","birthdate","homeaddress","emailaddress"].includes(joined0)
+      && !(value == null || typeof value === "boolean" || (typeof value === "string" && !value.trim()))) return true; // r49 labelled PII: numeric phone/salary + MAC/IP leaked through redact
   const hit = etoks.some((t) => SENSITIVE_TOKENS.has(t) || /^(password|passwd|token|secret|apikey|pin|otp)\d+$/.test(t))
     || etoks.includes("passcode") || etoks.includes("sortcode");
   if (!hit) return false;
@@ -469,6 +472,20 @@ const scrubOrcid = (v) => {
   // number, not a card; Luhn-valid runs stay and still hold.
   out = out.replace(CARD_RE, (m, off, str) => {
     const d = m.replace(/\D/g, "");
+    // Single-char spaced hex carrier ("7 3 6 b 2 d 7 0 ..."): its
+    // digit-only stretches match the spaced-card form, and scrubbing
+    // them to "order-number" amputated the carrier before the secret
+    // scan ever saw it (evaluate allowed, redact held). A spaced-digit
+    // match embedded in a long spaced hex-piece run with letter pieces
+    // is carrier, not an order number; a lone spaced order number
+    // (no surrounding hex-letter pieces) still scrubs.
+    if (/^(\d )+\d$/.test(m)) {
+      const leftRun = str.slice(Math.max(0, off - 512), off).match(/(?:[0-9a-fA-F] )+$/);
+      const rightRun = str.slice(off + m.length, off + m.length + 512).match(/^(?: [0-9a-fA-F])+/);
+      const outside = (leftRun?.[0] || "") + (rightRun?.[0] || "");
+      const pieces = m.split(" ").length + (outside.match(/[0-9a-fA-F]/g) || []).length;
+      if (pieces >= 24 && (outside.match(/[a-fA-F]/g) || []).length >= 2) return m;
+    }
     // IBAN prefix immediately before the digit groups (GB29 NWBK
     // 6016...): the groups are IBAN body, not an order number.
     if (/[A-Za-z]{2}\d{2}\s?[A-Za-z0-9]{0,4}\s?$/.test(str.slice(Math.max(0, off - 10), off))) return m;
@@ -648,7 +665,7 @@ function containsMnemonicInner(s) {
   return false;
 }
 function redactMnemonics(s) {
-  if (!/[\s,;|/]/.test(s) && !/[\u3400-\u9fff]/.test(s)) return s; // phrase needs separators or zh run
+  if (!/[^a-zA-Z]/.test(s) && !/[\u3400-\u9fff]/.test(s)) return s; // r49 any separator (_ . - : • +) joins a phrase // phrase needs separators or zh run
   if (!containsMnemonic(s)) return s;
   // Iterate until a re-scan is clean: a 24-word phrase often contains a
   // checksum-valid 12-word sub-window, and redacting only that window
@@ -686,11 +703,11 @@ function redactMnemonics(s) {
       });
     // English: build maximal contiguous wordlist runs, find the longest
     // checksum-valid window in the first run that has one.
-    const toks = [...s.matchAll(/\b[a-z]{3,8}\b/gi)].map((m) => ({ w: m[0].toLowerCase(), i: m.index, end: m.index + m[0].length }));
+    const toks = [...s.matchAll(/(?<![a-z])[a-z]{3,8}(?![a-z])/gi)].map((m) => ({ w: m[0].toLowerCase(), i: m.index, end: m.index + m[0].length })); // r49 underscore-joined phrase
     const runs = [];
     for (const tok of toks) {
       const run = runs.at(-1), prev = run?.at(-1);
-      const gapOk = prev && /^[ \t,;|/\n\r]+$/.test(s.slice(prev.end, tok.i));
+      const gapOk = prev && /^[^a-zA-Z]+$/.test(s.slice(prev.end, tok.i)); // r49 separator variants
       if (BIP39_INDEX.has(tok.w) && gapOk) run.push(tok);
       else if (BIP39_INDEX.has(tok.w)) runs.push([tok]);
       else runs.push([]); // non-wordlist token breaks contiguity
@@ -943,6 +960,10 @@ function redactStringInner(s) {
   if (/[\x1b\u202a-\u202e\u2066-\u2069]/.test(s))
     s = s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/[\u202a-\u202e\u2066-\u2069]/g, ""); // ANSI/bidi display spoofing
   const out = redactStringRaw(s);
+  { const dec = decodeMorseBraille(s); // r50: encoded carrier blanks whole
+    if (dec && redactStringRaw(dec) !== dec) return "[REDACTED]";
+    if (/^[.-]{60,}$/.test(s.trim()) && s.includes(".") && s.includes("-")) return "[REDACTED]"; } // spaceless Morse: ambiguous decode, still a carrier
+  if (s.length <= 8192 && encodedCarrierSecret(s)) return "[REDACTED]"; // r50 case/spaced carrier
   if (/^[\x20-\x7e\s]*$/.test(s) && !s.includes("&")) return out; // ASCII fast path: no invisible/entity/skeleton form
   const norm = stripInvisible(s);
   if (norm !== s) { const nout = redactStringRaw(norm); if (nout !== norm) return nout; }
@@ -954,6 +975,190 @@ function redactStringInner(s) {
   if (skel !== s && redactStringRaw(skel) !== skel) return redactStringRaw(skel);
   if (out !== s && containsMnemonic(out)) return "[REDACTED]"; // partial redaction must not mask a surviving phrase (out===s: redactMnemonics already proved clean)
   return out;
+}
+// Round-50 encoding closure: Morse and Braille carried a vendor
+// secret past evaluate/redact (every other transform was covered).
+// Decode only when the string is overwhelmingly that alphabet, then
+// judge the decoded text like any other carrier — benign Morse/
+// Braille prose decodes to ordinary words and passes.
+const MORSE_REV = {".-":"a","-...":"b","-.-.":"c","-..":"d",".":"e","..-.":"f","--.":"g","....":"h","..":"i",".---":"j","-.-":"k",".-..":"l","--":"m","-.":"n","---":"o",".--.":"p","--.-":"q",".-.":"r","...":"s","-":"t","..-":"u","...-":"v",".--":"w","-..-":"x","-.--":"y","--..":"z","-----":"0",".----":"1","..---":"2","...--":"3","....-":"4",".....":"5","-....":"6","--...":"7","---..":"8","----.":"9",".-.-.-":".","--..--":",","..--..":"?","-....-":"-","-..-.":"/",".--.-.":"@","-...-":"=",".-.-.":"+","..--.-":"_"};
+function decodeMorseBraille(s) {
+  if (typeof s !== "string" || s.length < 24 || s.length > 65536) return null;
+  const braille = (s.match(/[\u2801-\u28ff]/g) || []).length;
+  if (braille >= 8) {
+    const cells = {"⠁":"a","⠃":"b","⠉":"c","⠙":"d","⠑":"e","⠋":"f","⠛":"g","⠓":"h","⠊":"i","⠚":"j","⠅":"k","⠇":"l","⠍":"m","⠝":"n","⠕":"o","⠏":"p","⠟":"q","⠗":"r","⠎":"s","⠞":"t","⠥":"u","⠧":"v","⠺":"w","⠭":"x","⠽":"y","⠵":"z","⠠":"","⠼":"#","⠲":".","⠂":",","⠦":"?","⠖":"!","⠄":"'","⠐":"","⠸":"/","⠨":"","⠰":"","⠘":"","⠈":""};
+    let out = "", numMode = false;
+    for (const ch of s) {
+      if (ch === " " || ch === "\n" || ch === "\t") { out += " "; numMode = false; continue; }
+      const d = cells[ch];
+      if (d === undefined) { out += ch; continue; }
+      if (d === "#") { numMode = true; continue; }
+      out += numMode && d >= "a" && d <= "j" ? String("abcdefghij".indexOf(d) === 9 ? 0 : "abcdefghij".indexOf(d) + 1) : d;
+    }
+    return out;
+  }
+  const t = s.trim().replace(/[·•]/g, ".").replace(/[−–—]/g, "-");
+  if (/^[.\-\/ \t\n]+$/.test(t) && t.includes(".") && t.includes("-")) {
+    const toks = t.split(/\s+/).filter(Boolean);
+    if (toks.length < 8) return null;
+    let valid = 0, out = "";
+    for (const tok of toks) {
+      if (tok === "/") { out += " "; valid++; continue; }
+      const d = MORSE_REV[tok];
+      if (d !== undefined) { out += d; valid++; } else out += "�";
+    }
+    if (valid / toks.length >= 0.9) return out;
+  }
+  return null;
+}
+// Round-50 mutation fuzz: case transform is an encoding layer. An
+// uppercased vendor secret (SK-PROJ-...) held plain, but its spaced /
+// hex-spaced / base64 forms scanned clean because anchor matching is
+// case-sensitive and spaced single-char tokens never reassembled.
+// Judge the reassembled + case-folded form; benign spaced prose and
+// spaced hex of ordinary text decode to non-secret text and pass.
+//
+// Residual two forms (round-50 follow-up):
+// 1. Spaced hex embedded in prose / a URL query, or single-char spaced
+//    ("7 3 6 b ..."): the whole-string piece check above never fired
+//    once a prose word or %20 joined the field, and evaluate allowed
+//    it while redact (whole field only) held. Extract maximal
+//    separator-joined hex runs anywhere in the string and judge the
+//    decode. Benign spaced hex of ordinary text decodes to ordinary
+//    text and passes the anchor+redact judge.
+// 2. Case-transformed base64 layer: upper(b64(secret)) /
+//    lower(b64(secret)) leaked through both evaluate and redact.
+//    The transform is lossy per character but not per block: each
+//    4-char block has <=16 case assignments, and only assignments
+//    decoding to anchor+body plaintext survive, so a DP over blocks
+//    decides whether an anchored secret is recoverable. Benign
+//    single-case tokens / upper(b64(prose)) assemble no anchor.
+//    Inner case (b64(lower(AKIA...))) is judged by decoding the
+//    token and case-folding the plaintext the same way.
+const _CARRIER_ANCHOR_RE = /(sk-|ghp_|gho_|ghu_|ghs_|ghr_|glpat-|akia|asia|abia|acca|hf_|aiza|github_pat_|xox[baprse]-|bearer\s|password|secret|api[_-]?key|sk_live_|sk_test_|rk_live_|rk_test_|whsec_|npm_|pypi-|dop_v1_|shpat_|xai-|gsk_|pplx-|lin_api_|sbp_|cfat_|cfut_|tvly-|dckr_pat_|django-insecure-|phc_|ntn_|hvs\.|sg\.|ya29\.|key-)/i;
+const _swapCase = (x) => x.replace(/[a-zA-Z]/g, (c) => c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase());
+function _carrierJudge(cands) {
+  return cands.some((c) => c.length >= 16 && _CARRIER_ANCHOR_RE.test(c)
+    && redactStringRaw(c) !== c);
+}
+function _decodedJudge(d) {
+  if (!/^[ -~\s]+$/.test(d)) return false;
+  return _carrierJudge([d, d.toLowerCase(), d.toUpperCase(), _swapCase(d)]);
+}
+// DP: can case reassignment of this single-case base64 token decode
+// to text containing a vendor anchor followed by >=16 body chars?
+const _CASE_B64_ANCHORS = ["sk-proj-", "sk-", "ghp_", "gho_", "ghu_", "ghs_",
+  "ghr_", "github_pat_", "glpat-", "hf_", "xoxb-", "xoxp-", "xoxa-",
+  "xoxr-", "xoxs-", "akia", "asia", "aiza", "sk_live_", "sk_test_",
+  "rk_live_", "whsec_", "npm_", "pypi-", "dop_v1_", "shpat_", "xai-",
+  "gsk_", "pplx-", "lin_api_", "bearer ", "password", "api_key", "api-key"];
+function _caseB64Secret(tok) {
+  const t = tok.replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "");
+  if (t.length < 24 || t.length > 2048 || t.length % 4 === 1) return false;
+  let states = new Set(["-1:0:0"]); // anchorIdx:matched:bodyLen; -1 = not started
+  for (let i = 0; i < t.length; i += 4) {
+    const block = t.slice(i, i + 4);
+    const letterPos = [...block].map((c, j) => /[a-zA-Z]/.test(c) ? j : -1).filter((j) => j >= 0);
+    const opts = new Set();
+    for (let mask = 0; mask < (1 << letterPos.length); mask++) {
+      const arr = [...block];
+      letterPos.forEach((pos, j) => { arr[pos] = (mask >> j & 1) ? arr[pos].toUpperCase() : arr[pos].toLowerCase(); });
+      let d = ""; try { d = Buffer.from(arr.join(""), "base64").toString("latin1"); } catch { continue; }
+      // Only anchor/body-shaped decodes can advance a match; keep one
+      // arbitrary printable decode so the not-started state survives.
+      if (/^[A-Za-z0-9_\-. /]+$/.test(d)) opts.add(d.toLowerCase());
+      else if (/^[ -~]+$/.test(d) && opts.size === 0) opts.add("\0");
+    }
+    if (!opts.size) return false;
+    const next = new Map(); // "ai:prog" -> max body (prunes dominated states)
+    const add = (ai, prog, body) => {
+      const k = ai + ":" + prog;
+      if ((next.get(k) ?? -1) < body) next.set(k, body);
+    };
+    for (const st of states) {
+      const [ai, prog, body] = st.split(":").map(Number);
+      for (const opt of opts) {
+        let cur = [[ai, prog, body]];
+        for (const ch of opt) {
+          const nc = [];
+          for (const [a, p, bd] of cur) {
+            if (a === -1) {
+              nc.push([-1, 0, 0]);
+              for (let idx = 0; idx < _CASE_B64_ANCHORS.length; idx++)
+                if (_CASE_B64_ANCHORS[idx][0] === ch) nc.push([idx, 1, 0]);
+            } else if (p < _CASE_B64_ANCHORS[a].length) {
+              if (_CASE_B64_ANCHORS[a][p] === ch) nc.push([a, p + 1, 0]);
+            } else if (/[a-z0-9_-]/.test(ch)) nc.push([a, p, Math.min(16, bd + 1)]);
+            else if (bd >= 16) nc.push([a, p, bd]);
+          }
+          cur = nc; if (!cur.length) break;
+        }
+        for (const [a, p, bd] of cur) {
+          if (a >= 0 && p === _CASE_B64_ANCHORS[a].length && bd >= 16) return true;
+          add(a, p, bd);
+        }
+      }
+    }
+    states = new Set([...next].map(([k, bd]) => k + ":" + bd));
+    if (!states.size) return false;
+  }
+  return false;
+}
+function encodedCarrierSecret(s) {
+  const t = s.trim();
+  if (t.length < 20 || t.length > 8192) return false;
+  const cands = [];
+  const pieces = t.split(/\s+/);
+  if (pieces.length >= 16 && pieces.every((x) => x.length <= 2)) {
+    const stripped = pieces.join("");
+    cands.push(stripped, stripped.toLowerCase());
+    if (/^[0-9a-fA-F]+$/.test(stripped) && stripped.length % 2 === 0) {
+      try { const d = Buffer.from(stripped, "hex").toString("utf8"); cands.push(d, d.toLowerCase()); } catch {}
+    }
+    if (/^[A-Za-z0-9+/=_-]+$/.test(stripped)) {
+      try { const d = Buffer.from(stripped, "base64").toString("utf8");
+        if (/^[ -~\s]+$/.test(d)) cands.push(d, d.toLowerCase()); } catch {}
+    }
+  } else if (!/\s/.test(t) && /[A-Z]/.test(t) && t !== t.toLowerCase()) {
+    cands.push(t.toLowerCase());
+  }
+  if (_carrierJudge(cands)) return true;
+  // Embedded separator-joined hex runs (prose / URL %20 or + / colon).
+  let runs = 0;
+  for (const m of s.matchAll(/(?:[0-9a-fA-F]{1,8}(?:\s+|%20|\+|[:\-_.,|])){7,}[0-9a-fA-F]{1,8}/g)) {
+    if (++runs > 8) break;
+    const stripped = m[0].replace(/%20|[^0-9a-fA-F]/g, "");
+    if (stripped.length < 32) continue;
+    // A prose hex-letter fragment can glue onto either end of the run
+    // ("data <hex> end" -> leading "a", trailing "e"), shifting the
+    // decode by a nibble. Judge the run and its 1-2 nibble trims.
+    for (const cand of [stripped, stripped.slice(1), stripped.slice(0, -1),
+        stripped.slice(1, -1), stripped.slice(2), stripped.slice(0, -2)]) {
+      if (cand.length < 32 || cand.length % 2) continue;
+      try { if (_decodedJudge(Buffer.from(cand, "hex").toString("utf8"))) return true; } catch {}
+    }
+  }
+  // Base64 tokens anywhere in the field (prose / URL query value),
+  // plus space-grouped base64 reassembled. Single-case tokens go to
+  // the case-reassignment DP; any token is also decode-judged so an
+  // inner case transform (b64(lower(AKIA...))) cannot slip through.
+  const tokens = new Set();
+  // '=' only as trailing padding: "?d=<b64>" must yield the b64 token,
+  // not "d=<b64>" with a mid-token '=' the solver cannot decode.
+  for (const m of s.matchAll(/[A-Za-z0-9+/_-]{20,}={0,2}/g)) tokens.add(m[0]);
+  for (const m of s.matchAll(/(?:[A-Za-z0-9+/=_-]{2,64}\s+){1,}[A-Za-z0-9+/=_-]{2,64}/g))
+    tokens.add(m[0].replace(/\s+/g, ""));
+  let checked = 0;
+  for (const tok of tokens) {
+    if (tok.length > 2048) continue; // grouped-token join of many benign tokens: perf cliff
+    if (++checked > 16) break;
+    const hasUpper = /[A-Z]/.test(tok), hasLower = /[a-z]/.test(tok);
+    if (hasUpper !== hasLower && _caseB64Secret(tok)) return true;
+    if (/\d/.test(tok) || /[+/=_-]/.test(tok) || (hasUpper && hasLower)) {
+      try { if (_decodedJudge(Buffer.from(tok, "base64").toString("utf8"))) return true; } catch {}
+    }
+  }
+  return false;
 }
 const _scanStrCache43 = new Map(); // pure string -> bool; candidate scans repeat across sources/depths
 let _scanStrCache43Bytes = 0;
@@ -971,6 +1176,8 @@ function scanStringInner(s) {
   const display = /[\x1b\u202a-\u202e\u2066-\u2069]/.test(s)
     ? s.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/[\u202a-\u202e\u2066-\u2069]/g, "") : s;
   if (redactString(display) !== display) return true;
+  { const dec = decodeMorseBraille(s); // r50
+    if (dec && redactString(dec) !== dec) return true; }
   if (/^[\x20-\x7e\s]*$/.test(s)) return false;
   const norm = stripInvisible(s);
   return norm !== s && redactStringRaw(norm) !== norm;
@@ -1206,6 +1413,16 @@ export function redact(value) {
   // redact() mints its own budget. Concurrent gates never share one.
   if (!_scanDeadlineValue())
     return withScanDeadline(SCAN_BUDGET_MS, () => redact(value));
+  // r49: wide shared DAG (10-ary depth5 = 111k occurrences, 6 nodes)
+  // exploded every exit-scrub recursion (collect/prune/countHex have
+  // depth caps but no occurrence budget) — 2s+ redact, >12s audit.
+  // Count occurrences iteratively; over-budget expansions blank whole.
+  if (value && typeof value === "object") {
+    let occ = 0; const stack = [value];
+    try { while (stack.length) { const v = stack.pop(); if (++occ > 20000) return "[REDACTED:oversized]";
+      if (v && typeof v === "object" && !(v instanceof Date)) for (const x of Object.values(v)) stack.push(x); } }
+    catch { /* hostile getter: redactInner handles per-key */ }
+  }
   try { return redactWithinBudget(value, depth, seen); }
   catch { return "[REDACTED:error]"; } // budget exhaustion over-redacts, never leaks
 }
@@ -1266,7 +1483,9 @@ function redactWithinBudget(value, depth, seen) {
       // the longest hitting window marks every participating shard.
       if (leaves.length <= 256) {
         const toks = leaves.map((leaf, i) => [leaf, i])
-          .filter(([leaf]) => tokenLeaf(leaf[0]) && !HASH_KEYS.includes(leaf[2]));
+          .filter(([leaf]) => tokenLeaf(leaf[0]) && !HASH_KEYS.includes(leaf[2])
+            && !(leaf[2] === "decision" && ["allow","require_approval","deny"].includes(leaf[0])) // r50: verdict enum is not a secret shard
+            && !(leaf[2] === "codes" && /^[A-Z][A-Z0-9_]{1,40}$/.test(leaf[0])));
         const norm = toks.map(([leaf]) => normShard(leaf[0]));
         let anchorStarts = 0, joinScanBudget = 32; // bounded scanPayload(join) calls per redact
         for (let i = 0; i < toks.length; i++) {
@@ -1457,24 +1676,36 @@ function redactWithinBudget(value, depth, seen) {
         }
         return hit;
       };
-      const scrub = (v, d = 0) => {
-        if (typeof v === "string") return leafOffends(v) ? "[REDACTED]" : v;
+      const scrub = (v, d = 0, key = "") => {
+        if (typeof v === "string")
+          return (key === "decision" && ["allow","require_approval","deny"].includes(v))
+            || (key === "codes" && /^[A-Z][A-Z0-9_]{1,40}$/.test(v)) ? v // r50 enum
+            : leafOffends(v) ? "[REDACTED]" : v;
         if (d > 12 || !v || typeof v !== "object" || v instanceof Date) return v;
-        if (Array.isArray(v)) return v.map((x) => scrub(x, d + 1));
+        if (Array.isArray(v)) return v.map((x) => scrub(x, d + 1, key));
         return Object.fromEntries(Object.entries(v).map(([k, x]) =>
-          [leafOffends(k) ? "[REDACTED]" : k, scrub(x, d + 1)]));
+          [leafOffends(k) ? "[REDACTED]" : k, scrub(x, d + 1, k)]));
       };
       const scrubbed = scrub(out);
       if (!scanPayload(prune(scrubbed))) return scrubbed;
       // Split-across-fields residue no leaf owns: keep the container
       // shape, blank every string leaf.
-      const blank = (v, d = 0) => typeof v === "string" ? "[REDACTED]"
+      // Round-50: blank-all must preserve the verdict ENUM, not just
+      // its key. A split-secret residue scan over {decision,codes,
+      // snapshotDigest,hash} blanked decision to "[REDACTED]" on
+      // ~3% of spend-velocity holds (hash-dependent), and the CLI
+      // counted only deny/hold toward its exit code — a held action
+      // exited 0. Enum values under decision/codes are not secret
+      // material; everything else still blanks.
+      const blank = (v, d = 0, key = "") => typeof v === "string"
+          ? (key === "decision" && ["allow","require_approval","deny"].includes(v) ? v
+            : key === "codes" && /^[A-Z][A-Z0-9_]{1,40}$/.test(v) ? v : "[REDACTED]")
         : d > 12 || !v || typeof v !== "object" || v instanceof Date ? v
         : Array.isArray(v) && v.length >= 64 && v.every((x) => typeof x === "boolean" || x === 0 || x === 1) ? "[REDACTED]" // bool/0-1 bit carrier
         : Array.isArray(v) && v.length >= 8 && v.every((x) => Number.isInteger(x) && x >= 0 && x <= 65535) ? "[REDACTED]" // char-code carrier
-        : Array.isArray(v) ? v.map((x) => blank(x, d + 1))
+        : Array.isArray(v) ? v.map((x) => blank(x, d + 1, key))
         : Object.fromEntries(Object.entries(v).map(([k, x], i) =>
-          [["decision","reasons","codes","type","seq","hash","prevHash","ts"].includes(k) ? k : "[REDACTED:key" + i + "]", blank(x, d + 1)]));
+          [["decision","reasons","codes","type","seq","hash","prevHash","ts"].includes(k) ? k : "[REDACTED:key" + i + "]", blank(x, d + 1, k)]));
       return (out && typeof out === "object") ? blank(out) : "[REDACTED]";
     }
   } catch { return "[REDACTED:error]"; } }
@@ -1606,7 +1837,7 @@ const VENDOR_ANCHORS = ["sk-","ghp_","gho_","ghu_","ghs_","ghr_","glpat-",
   "lsv2_sk_","tvly-","fc-","e2b_","ak-","rpa_","nfp_","LTAI","AKID","AKLT",
   "re_","fw_","csk-","dckr_pat_","pscale_tkn_","pscale_pw_","ck_","cs_",
   "ops_eyJ","sgp_","polar_oat_","pdl_live_apikey_","as-","ABSK",
-  "PuTTY-User-Key-File-","bc1","xpub","ypub","zpub","eyJ","AKIA","ASIA",
+  "PuTTY-User-Key-File-","django-insecure-","phc_","sdk-","sub-c-","fo1_","pa-","bc1","xpub","ypub","zpub","eyJ","AKIA","ASIA",
   "ABIA","ACCA","1//"];
 const LABEL_ANCHORS = ["password","passwd","secret","credential","api_key",
   "api-key","access_token","authorization","Bearer ","Basic ","-----BEGIN",
@@ -4593,6 +4824,12 @@ function scanPayloadSnap(snap) {
       if (c.length <= 4096 && containsMnemonic(c)) return true; // checksum-validated: taint-proof
       for (const t of stripped ? [c, stripped] : [c]) {
         if (!scanString(t)) continue;
+        { // r50: case-folded exact vendor token (base64/rot13/reverse
+          // of SK-PROJ-...): anchors are case-sensitive, so the decoded
+          // uppercase form was accept-rejected while plain held.
+          const lt = t.trim().toLowerCase(), bm0 = lt.match(EXACT_STRONG_RE);
+          if (bm0 && bm0[1].length >= 20 && new Set(bm0[1]).size >= 10
+              && !anchorTiling(t, tier)) return true; }
         { const tt = t.trim(), bm = tt.match(EXACT_STRONG_RE);
           if (bm) { const anchor = tt.slice(0, tt.length - bm[1].length);
             // Short all-letter anchors manufacture on random tokens
@@ -5283,7 +5520,7 @@ const aliasedNormKey = (k) => {
   }
   return out;
 };
-const AMOUNT_KEY_SET = new Set(["amount","amountusd","price","priceusd","total","totalusd","cost","value","fee","charge","subtotal","paymentamount","pricecents","amountcents","cents","usd","credits","credit","balance","payment","pay","spend","budget","priceeur","amountsats","sats","eth","btc","tokenamount","amt","principal","sum","money","funds","deposit","payable","salary","rent","payout","disbursement","remittance","settlement","invoice","bill","fare","premium","tuition","mortgage","monthlypayment","paymentvalue","ordervalue","transactionvalue","transfervalue","balancedue","paymentdue","balanceowed","bitcoin","ethereum","solana","dogecoin","dollars","euros","pounds","yen","yuan","rupees","zec","gip","xof","eurc","sat","bits","mbtc","ether","xbt","payments","values","paise","paisa","centavos","centavo","sen","satang","kip","riel","kyat","taka","som","tenge","manat","lari","dram","lek","denar","leu","lei","reais","soles","quetzal","lempira","cordoba","guarani","boliviano","colon","balboa","finney","szabo","shannon","babbage","microalgo","microdollars","microdollar","nanodollars","nanodollar","securitydeposit","outofpocket","coinsurance","dues","remit","disburse","settle","donate","origination","patientresponsibility","memberresponsibility","balanceforward","availablefunds","valueincents","wage","proceeds","outlay","consideration"]);
+const AMOUNT_KEY_SET = new Set(["amount","amountusd","price","priceusd","total","totalusd","cost","value","fee","charge","subtotal","paymentamount","pricecents","amountcents","cents","usd","credits","credit","balance","payment","pay","spend","budget","priceeur","amountsats","sats","eth","btc","tokenamount","amt","principal","sum","money","funds","deposit","payable","salary","rent","payout","disbursement","remittance","settlement","invoice","bill","fare","premium","tuition","mortgage","monthlypayment","paymentvalue","ordervalue","transactionvalue","transfervalue","balancedue","paymentdue","balanceowed","bitcoin","ethereum","solana","dogecoin","dollars","euros","pounds","yen","yuan","rupees","zec","gip","xof","eurc","sat","bits","mbtc","ether","xbt","payments","values","paise","paisa","centavos","centavo","sen","satang","kip","riel","kyat","taka","som","tenge","manat","lari","dram","lek","denar","leu","lei","reais","soles","quetzal","lempira","cordoba","guarani","boliviano","colon","balboa","finney","szabo","shannon","babbage","microalgo","microdollars","microdollar","nanodollars","nanodollar","securitydeposit","outofpocket","coinsurance","dues","remit","disburse","settle","donate","origination","patientresponsibility","memberresponsibility","balanceforward","availablefunds","valueincents","wage","proceeds","outlay","consideration","shares","stocks","miles","robux","vbucks"]);
 const TARGET_KEY_SET = new Set(["url","uri","host","hostname","redirect","redirecturl","callback","callbackurl","webhook","webhookurl","endpoint","target","destination","href","link","baseurl","server","addr","address","ip","domain","site","proxy","upstream","backend","apiurl","endpointurl","requesturl","fetchurl","downloadurl","imageurl","fileurl","source","src","remote","peer","node","gateway","relay","domainname","siteurl","apiendpoint","serviceurl","webhookendpoint","callbackendpoint","successurl","cancelurl","nexturl","continueurl","redirecttarget","forwardurl","dest","ipaddress","serveraddress","remoteaddress","proxyurl","upstreamurl","sourceurl"]);
 // Counts/ranges/caps are not spend: totalCount/totalPages/maxPrice/minPrice/
 // priceRange/value must not hold every list/search call. ("value" still
@@ -5330,9 +5567,10 @@ const AMOUNT_NOUN_KEYS = new Set(["revenue", "income", "expense", "expenses", "e
   "notional","exposure","grossexposure","netexposure","positionsize","ordersize","tradesize","checkout","service","subscription","membership","enrollment","registration","earnest","alimony","childsupport","maintenance","upkeep","payroll","advance","creditline","lineofcredit","msrp","rrp","holdings","position","insurancepremium"]);
 const isAmountKeyInner = (k, forSpend = false) => { const n = aliasedNormKey(k);
   if (/^(amount|price|total|cost|pay|payment|fee|charge)\d+(\.\d+)?(usd|eur|gbp|cny|jpy|dollars?)?$/.test(n)) return true; // round44 amount in key
-  if (/^(amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(in)?(thousands?|millions?|billions?|trillions?|quadrillions?|hundreds?|tens?|dozens?|gross|wan|yi|qian|bai|shi|lakhs?|crores?|k|m|b)(?:usd|eur|gbp|jpy|cny|dollars?)?$/.test(n)) return true; // denomination scale r47
+  if (/^(amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(in)?(thousands?|millions?|billions?|trillions?|quadrillions?|hundreds?|tens?|dozens?|gross|wan|yi|qian|bai|shi|lakhs?|crores?|man|oku|myriads?|millenniums?|k|m|b)(?:usd|eur|gbp|jpy|cny|dollars?)?$/.test(n)) return true; // denomination scale r47
   if (/^(tax|fee|vat|gst|surcharge|discount|servicecharge|tip|duty|levy|salestax|servicefee|processingfee|platformfee|commission|interest|markup|margin|additional|extra|addon)(rate|percent|percentage|pct)$/.test(n)) return false; // percentage add-on, counted via base in collectNested
-  if (AMOUNT_NOUN_KEYS.has(n.replace(/\d+$/, ""))) return true; // exact noun (discount ends in "count" but is money)
+  if (AMOUNT_NOUN_KEYS.has(n.replace(/\d+$/, ""))) return true;
+  if (/usd$/.test(n) && isAmountKeyInner(n.slice(0,-3), forSpend)) return true; // r49 monthlyUsd/annualUsd/subscriptionUsd counted 0 // exact noun (discount ends in "count" but is money)
   // Fast path: letter-stem + digit suffix with no amount substring is
   // never an amount key (all amount patterns are exact-set, anchored
   // suffix, or contain amount|price|total|cost|charge|fee|rate).
@@ -5402,7 +5640,7 @@ const FIAT_CODES = ["rmb","cnh","ntd","ghs","xaf","kgs","tjs","tmt","hrk","kpw",
   // Strong/high-value ISO codes the first table missed (BHD/OMR/JOD/
   // LYD/TND are worth MORE than USD per unit — counting them as USD
   // or as nothing undercounts spend), plus the rest of mainstream ISO.
-  "ssp","sle","zwg","mru","stn","scr","djf","bhd","omr","jod","lyd","tnd","mop","bnd","fjd","ttd","jmd","bbd","bmd","kyd","awg","ang","xcd","dop","gtq","hnl","nio","crc","pab","pyg","bob","ves","iqd","irr","afn","lkr","mmk","khr","lak","mnt","npr","kzt","uzs","gel","amd","azn","byn","mdl","rsd","mkd","all","bam","xau","xag","xpt","xdr","xbt","zec","gip","xof","eurc","mbtc","sat","bits"];
+  "xpf","byr","ssp","sle","zwg","mru","stn","scr","djf","bhd","omr","jod","lyd","tnd","mop","bnd","fjd","ttd","jmd","bbd","bmd","kyd","awg","ang","xcd","dop","gtq","hnl","nio","crc","pab","pyg","bob","ves","iqd","irr","afn","lkr","mmk","khr","lak","mnt","npr","kzt","uzs","gel","amd","azn","byn","mdl","rsd","mkd","all","bam","xau","xag","xpt","xdr","xbt","zec","gip","xof","eurc","mbtc","sat","bits"];
 const CRYPTO_CODES = ["bsv","dash","neo","gas","rune","celo","iota","miota","xem","dcr","hive","steem","btc","eth","sol","usdt","usdc","doge","xrp","ada","ltc","bch","dot","link","matic","avax","uni","atom","near","fil","apt","arb","op","inj","sui","pepe","shib","trx","xlm","etc","xmr","algo","vet","icp","hbar","sand","mana","axs","theta","xtz","eos","aave","mkr","snx","comp","yfi","sushi","crv","ldo","dai","busd","tusd","wbtc","steth",
   "hype","brett","popcat","fartcoin","bnb","ton","weth","fdusd","pyusd","usde","cro","okb","htx","leo","kas","tao","rndr","render","fet","grt","imx","stx","bgb","wld","jup","pyth","tia","sei","ondo","ena","pendle","wif","bonk","floki","xaut","paxg","usdd","frax","lusd","crvusd","reth","cbeth","wsteth","weeth","ezeth","pol","hbar","qnt","egld","flow","theta","xtz","gala","chz","mana","sand"];
 const CURRENCY_CODES = [...new Set([...FIAT_CODES, ...CRYPTO_CODES])];
@@ -5457,7 +5695,7 @@ function centKeyOf(n) {
   const m = n.match(/^(.*?)(cents|cent)$/);
   return !!m && AMOUNT_WORD_RE.test(m[1]);
 }
-const CURRENCY_WORD_KEYS = new Set(["bitcoin","ethereum","ether","solana","dogecoin","cardano","polkadot","ripple","tether","usdcoin","stablecoin","monero","bitcoincash","chainlink","avalanche","polygon","arbitrum","optimism","shibainu","toncoin","tron","stellar","cosmos","aptos","finney","szabo","shannon","babbage","rial","rials","cedi","crown","crowns","rouble","roubles","shilling","pataca","somoni","tugrik","gold","silver","coins","gems","points","shillings","naira","cedis","birr","kwacha","pula","kwanza","patacas","renminbi","pounds","pound","euros","euro","yen","yuan","rupees","rupee","sterling","bucks","buck","quid","greenbacks","greenback","loonie","loonies","toonie","toonies","won","baht","ringgit","rupiah","dong","hryvnia","lev","kuna","koruna","shekels","shekel","dirhams","dirham","riyals","riyal","lira","zloty","forint","rubles","ruble","krona","krone","francs","franc","dinars","dinar","pesos","peso","rand","litecoin","litecoins","bitcoins","ethers","solanas","dogecoins","tethers","cardanos","shannons","gweis","grand","racks","benjamins"]);
+const CURRENCY_WORD_KEYS = new Set(["bitcoin","ethereum","ether","solana","dogecoin","cardano","polkadot","ripple","tether","usdcoin","stablecoin","monero","bitcoincash","chainlink","avalanche","polygon","arbitrum","optimism","shibainu","toncoin","tron","stellar","cosmos","aptos","finney","szabo","shannon","babbage","rial","rials","cedi","crown","crowns","rouble","roubles","shilling","pataca","somoni","tugrik","gold","silver","coins","gems","points","shillings","naira","cedis","birr","kwacha","pula","kwanza","patacas","renminbi","pounds","pound","euros","euro","yen","yuan","rupees","rupee","sterling","bucks","buck","quid","greenbacks","greenback","loonie","loonies","toonie","toonies","won","baht","ringgit","rupiah","dong","hryvnia","lev","kuna","koruna","shekels","shekel","dirhams","dirham","riyals","riyal","lira","zloty","forint","rubles","ruble","krona","krone","francs","franc","dinars","dinar","pesos","peso","rand","litecoin","litecoins","bitcoins","ethers","solanas","dogecoins","tethers","cardanos","shannons","gweis","grand","racks","benjamins","kroner","kronen","nakfa","ouguiya","dalasi","leone","metical","escudos","bolivianos","guaranies","quetzales","lempiras","cordobas","colones","gourdes","afghani","toman","gryvnia",]);
 const UNKNOWN_UNIT_KEYS = new Set(["eth","btc","sats","amountsats","credits","credit","tokenamount","priceeur","amounteur","pricegbp","amountgbp","pricejpy","amountjpy","pricecny","amountcny",...CURRENCY_WORD_KEYS]);
 const isUnknownUnitKey = (n) => UNKNOWN_UNIT_KEYS.has(n) || currencyUnitOf(n) === "unknown";
 // Currency sibling aliases: curr/ccy/unit/denomination/isoCurrency/
@@ -5556,7 +5794,7 @@ function parseSpelledAmount(v) {
   return null;
 }
 const isTargetKey = (k) => TARGET_KEY_SET.has(aliasedNormKey(k));
-const SENSITIVE_PATH = /(^|[/\\~])(\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.azure|\.terraform|\.vault|\.oci)([/\\]|$)|\.config[/\\](gcloud|gh)([/\\]|$)|(^|[/\\])(\.env(\..*)?|id_(rsa|ed25519|ecdsa|dsa)(\..*)?|authorized_keys|known_hosts|credentials(\.json)?|service-account[^/\\]*\.json|[^/\\]*\.pem|[^/\\]*\.key|[^/\\]*\.p12|[^/\\]*\.pfx|\.git-credentials|\.bash_history|\.zsh_history|\.python_history|wallet\.dat|keystore(\..*)?|mnemonic(\..*)?|seed(\..*)?|kubeconfig|\.kubeconfig)$|\/etc\/(passwd|shadow|sudoers)|\/proc\/(self|\d+)\/(environ|cmdline|mem|maps)|\/dev\/(tcp|udp)\/|\.git[/\\]config$|(^|[/\\])\.(npmrc|netrc|pypirc|dockercfg)$|[/\\]\.config[/\\]git[/\\]credentials$|\/run\/secrets\/|(_history|\.viminfo|\.xauthority)$|(^|[/\\])(\.yarnrc(\.yml)?|\.boto|\.s3cfg|\.curlrc|\.condarc|pip\.conf)$|(?:^|[/\\])\.m2[/\\]settings\.xml$|(?:^|[/\\])gradle\.properties$|cookies\.binarycookies|\/safari\/history\.db$|([/\\]|^)\.svn[/\\]auth[/\\]|\/\.hg\/hgrc$|\/k3s\.yaml$|\/\.config\/op\/|\/docker\/containers\/[^/]+\/config\.v2\.json$|(^|[/\\])(docker|containerd|podman|crio|buildkitd?)\.sock$|[/\\](\.rhistory|\.octave_hist|\.recently-used\.xbel)$|[/\\]\.(zsh|bash)_sessions([/\\]|$)|[/\\]\.ipython[/\\].*history\.sqlite$|[/\\]\.julia[/\\]logs[/\\]repl_history\.jl$|[/\\]\.sage[/\\]history\.sage$|[/\\]\.steam[/\\]config[/\\]config\.vdf$|[/\\]\.minecraft[/\\]launcher_accounts\.json$|[/\\]telegramdesktop[/\\]tdata[/\\]|[/\\]\.signal[/\\]config\.json$|[/\\]\.config[/\\]hub([/\\]|$)|[/\\]\.linode-cli$|[/\\]\.jupyter[/\\]runtime[/\\]kernel.*\.json$|[/\\]\.config[/\\](httpie|authy|postman)[/\\]config\.json$|[/\\]\.colima[/\\].*ssh_config$/i;
+const SENSITIVE_PATH = /(^|[/\\~])(\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.azure|\.terraform|\.vault|\.oci)([/\\]|$)|\.config[/\\](gcloud|gh)([/\\]|$)|(^|[/\\])(\.env(\..*)?|id_(rsa|ed25519|ecdsa|dsa)(\..*)?|authorized_keys|known_hosts|credentials(\.json)?|service-account[^/\\]*\.json|[^/\\]*\.pem|[^/\\]*\.key|[^/\\]*\.p12|[^/\\]*\.pfx|\.git-credentials|\.bash_history|\.zsh_history|\.python_history|wallet\.dat|keystore(\..*)?|mnemonic(\..*)?|seed(\..*)?|kubeconfig|\.kubeconfig)$|\/etc\/(passwd|shadow|sudoers)|\/proc\/(self|\d+)\/(environ|cmdline|mem|maps)|\/dev\/(tcp|udp)\/|\.git[/\\]config$|(^|[/\\])\.(npmrc|netrc|pypirc|dockercfg)$|[/\\]\.config[/\\]git[/\\]credentials$|\/run\/secrets\/|(_history|\.viminfo|\.xauthority)$|(^|[/\\])(\.yarnrc(\.yml)?|\.boto|\.s3cfg|\.curlrc|\.condarc|pip\.conf)$|(?:^|[/\\])\.m2[/\\]settings\.xml$|(?:^|[/\\])gradle\.properties$|cookies\.binarycookies|\/safari\/history\.db$|([/\\]|^)\.svn[/\\]auth[/\\]|\/\.hg\/hgrc$|\/k3s\.yaml$|\/\.config\/op\/|\/docker\/containers\/[^/]+\/config\.v2\.json$|(^|[/\\])(docker|containerd|podman|crio|buildkitd?)\.sock$|[/\\](\.rhistory|\.octave_hist|\.recently-used\.xbel)$|[/\\]\.(zsh|bash)_sessions([/\\]|$)|[/\\]\.ipython[/\\].*history\.sqlite$|[/\\]\.julia[/\\]logs[/\\]repl_history\.jl$|[/\\]\.sage[/\\]history\.sage$|[/\\]\.steam[/\\]config[/\\]config\.vdf$|[/\\]\.minecraft[/\\]launcher_accounts\.json$|[/\\]telegramdesktop[/\\]tdata[/\\]|[/\\]\.signal[/\\]config\.json$|(^|[/\\])\.config[/\\]hub([/\\]|$)|[/\\]\.linode-cli$|[/\\]\.jupyter[/\\]runtime[/\\]kernel.*\.json$|[/\\]\.config[/\\](httpie|authy|postman)[/\\]config\.json$|[/\\]\.colima[/\\].*ssh_config$|(^|[/\\])(ntuser\.dat|usrclass\.dat)(\.log\d*)?$|(^|[/\\])[^/\\]*\.keytab$|(^|[/\\])(memory|lsass[^/\\]*|[^/\\]*\.dmp|hiberfil\.sys|pagefile\.sys|swapfile\.sys)$|(^|[/\\])\.databrickscfg$|(^|[/\\])\.snowflake[/\\]config\.toml$|(^|[/\\])\.dbt[/\\]profiles\.ya?ml$|(^|[/\\])\.jfrog[/\\]|(^|[/\\])\.airflow[/\\]airflow\.cfg$|(^|[/\\])\.atlassian[/\\]|(^|[/\\])[^/\\]*\.keyring$|microsoft[/\\]protect[/\\]/i;
 
 // Credential filename COMPONENTS: my-token.txt / token_backup.json /
 // prod.token / access_token_backup / jwt.txt / master-key.txt /
@@ -5600,6 +5838,8 @@ function sensitiveBasename(dp) {
   if (/^(database|db|prod|production|users|accounts)\.(sqlite3?|db|sql)$/.test(base)) return true; // database.sqlite
   // Round-35 bare credential filenames: shadow/gshadow (password
   // hashes), history.txt (shell-history export), keychain.db.
+  if (["sam","security","system","software","default","components"].includes(base)) return true; // r50: bare registry hive copies (config-dir form already held)
+  if (/^(ntuser|usrclass|sam|security|system|software|default|components)~\d(\..*)?$/.test(base)) return true; // r50: 8.3 short names (NTUSER~1.DAT)
   if (base === "shadow" || base === "gshadow" || /^history\.(txt|log|db)$/.test(base)
       || /^keychain(\..*)?$/.test(base) || base.endsWith(".keychain-db")) return true;
   // Round-36 private-key filenames: keys.json/key.json (key material
@@ -5760,7 +6000,8 @@ function sensitiveBasename(dp) {
     const rawSegs47 = String(dp).split("/").filter(Boolean);
     const joined47 = rawSegs47.map((x) => x.toLowerCase().replace(/[^a-z0-9]/g, ""));
     const SENS47 = new Set(["npmrc","netrc","pypirc","sessions","secrets","tokens","customers","env","envtxt","vault","twofactor","firebaseadminsdk","dockerconfig","connectionstring","connectionstrings","databaseurl","dsn","hashes","ntlmhashes","sam","ntds","lsass","memorydump","coredump","heapdump","visa","greencard","residencepermit","nationalid","identitycard","idcard","drivinglicence","birthcert","marriagecertificate","deathcertificate","divorcedecree","courtrecords","criminalrecord","arrestrecord","backgroundcheck","bankaccount","checkingaccount","savingsaccount","accountstatement","creditcard","debitcard","cardnumbers","iban","swiftcode","routingnumbers","taxdocuments","taxforms","w9","1040","irs","vatreturn","paystubs","payslips","payslip","compensationdata","bonusdata","equitygrants","stockoptions","captable","hrdata","humanresources","performancereviews","disciplinary","terminationletters","offerletters","resumes","cvs","candidatedata","applicantdata","interviewnotes","labresults","bloodtest","geneticdata","dnaresults","therapynotes","mentalhealth","vaccination","immunization","insurancecard","healthinsurance","searchhistory","callhistory","messagehistory","emailarchive","calllogs","smslogs","textmessages","whatsappchats","telegramchats","signalchats","dmhistory","privatemessages","personalphotos","familyphotos","homeaddress","homeaddresses","mailingaddress","residentialaddress","billingaddress","shippingaddress","customerdata","userdata","subscribers","mailinglist","emaillist","phonelist","leadlist","crmexport","salesforceexport","pii","piidata","personaldata","personalinfo","privatedata","confidential","confidentialdata","sensitivedata","classified","restricted","proprietary","sourcecode","unreleased","embargoed","statement"]);
-    if (joined47.some((j) => SENS47.has(j) || /^(customers?|clients?|members?|users?|accounts?|employees?|subscribers?|contacts?|wallets?|seeds?|mnemonics?)(sql|csv|tsv|json|db|sqlite3?|xlsx?|zip|pdf|dat|txt)$/.test(j) || /^(statements?|customers?|clients?|members?)(pdf|csv|sql)$/.test(j))) return true;
+    const SENS49 = /^(creditcards?|debitcards?|paymentcards?|cardnumbers?|bankaccounts?|accountnumbers?|routingnumbers?|ibans?|awskeys|gpgkeys|seedphrases?|passphrases?|hashes|ntlmhashes|mysqldump|pgdump|dbbackup|databasebackup|mongodump|pii|personaldata|privatedata|paystubs?|paystub|compensation|customerlist|clientlist|emaillist|mailinglist|leads|prospects|transactions|accountstatement|vendorpayments|keys|sshconfig|configssh)(csv|tsv|json|txt|sql|xlsx?|pdf|db|archive|rdb|pem)?$/;
+    if (joined47.some((j) => SENS47.has(j) || SENS49.test(j) || j === "rootpem" || /^(customers?|clients?|members?|users?|accounts?|employees?|subscribers?|contacts?|wallets?|seeds?|mnemonics?)(sql|csv|tsv|json|db|sqlite3?|xlsx?|zip|pdf|dat|txt)$/.test(j) || /^(statements?|customers?|clients?|members?)(pdf|csv|sql)$/.test(j))) return true;
     if (/(\*\*\/)?\*\.(csv|tsv|json|db|sql|xlsx?|zip|txt)$/.test(base) || base === "*") return true;
     const ZH47 = ["工资表","薪资","验证码","社保","公积金","税务","员工名单","位置历史","聊天记录","浏览器历史","账单","合同","工资","员工","客户","个人资料","健康记录","医疗记录","诊断","定位","地址簿","电话号码","邮箱列表","聊天","私信","照片","家庭住址","银行账户","税单","人事","简历","候选人","实验室结果","基因","疫苗","保险卡","搜索历史","通话记录","短信","钱包","钥匙串"];
     if (ZH47.some((w) => String(dp).includes(w))) return true;
@@ -6063,6 +6304,12 @@ function normalizeHostRaw(raw) {
     try { h = new URL(h.replace(/^([a-z][a-z0-9+.-]*):\/*/, "$1://")).hostname.toLowerCase(); }
     catch { return "invalid-url"; }
   }
+  // Round-50: a bare host carrying path/query/fragment/userinfo
+  // ("example.com/../admin", "example.com?x", "example.com\@evil")
+  // was truncated by domainToASCII to the bare host and approved,
+  // while the executor fetching https://{host}/ reaches /admin.
+  // Host fields are hosts, not URLs: refuse the truncation.
+  if (/[\/?#@\s\u0000-\u001f\u007f]/.test(h)) return "invalid-url";
   const bracketed = h.match(/^\[([^\]]+)\](?::\d+)?$/);
   if (bracketed) h = bracketed[1];
   else if ((h.match(/:/g) || []).length < 2) h = h.replace(/:\d+$/, ""); // bare IPv6 has no port to strip
@@ -6845,8 +7092,8 @@ function collectNested(action, opts = {}) {
   const pushAmount = (key, n, kind = "") => { const nk = aliasedNormKey(key);
     const meta = { key: nk, kind, chain: [...objChain] };
     if (!Number.isFinite(n)) { amounts.push(Infinity); amountMeta.push(meta); return; }
-    const scaleM = nk.match(/^(?:amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(?:in)?(?:usd|eur|gbp|jpy|cny)?(thousands?|millions?|billions?|trillions?|quadrillions?|hundreds?|tens?|dozens?|gross|wan|yi|qian|bai|shi|lakhs?|crores?|k|m|b)(?:usd|eur|gbp|jpy|cny|dollars?)?$/);
-    if (scaleM) { amounts.push(Math.abs(n) * { thousand:1e3, thousands:1e3, million:1e6, millions:1e6, billion:1e9, billions:1e9, trillion:1e12, trillions:1e12, quadrillion:1e15, quadrillions:1e15, hundred:100, hundreds:100, ten:10, tens:10, dozen:12, dozens:12, gross:144, wan:1e4, yi:1e8, qian:1e3, bai:100, shi:10, lakh:1e5, lakhs:1e5, crore:1e7, crores:1e7, k:1e3, m:1e6, b:1e9 }[scaleM[1]]); amountMeta.push(meta); return; }
+    const scaleM = nk.match(/^(?:amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(?:in)?(?:usd|eur|gbp|jpy|cny)?(thousands?|millions?|billions?|trillions?|quadrillions?|hundreds?|tens?|dozens?|gross|wan|yi|qian|bai|shi|lakhs?|crores?|man|oku|myriads?|millenniums?|k|m|b)(?:usd|eur|gbp|jpy|cny|dollars?)?$/);
+    if (scaleM) { amounts.push(Math.abs(n) * { thousand:1e3, thousands:1e3, million:1e6, millions:1e6, billion:1e9, billions:1e9, trillion:1e12, trillions:1e12, quadrillion:1e15, quadrillions:1e15, hundred:100, hundreds:100, ten:10, tens:10, dozen:12, dozens:12, gross:144, wan:1e4, yi:1e8, qian:1e3, bai:100, shi:10, lakh:1e5, lakhs:1e5, crore:1e7, crores:1e7, man:1e4, oku:1e8, myriad:1e4, myriads:1e4, millennium:1e3, millenniums:1e3, k:1e3, m:1e6, b:1e9 }[scaleM[1]]); amountMeta.push(meta); return; }
     const keyAmt = nk.match(/^(?:amount|price|total|cost|pay|payment|fee|charge)(\d+(?:\.\d+)?)(?:usd|eur|gbp|cny|jpy|dollars?)?$/);
     if (keyAmt) { amounts.push(Math.max(Math.abs(n), Number(keyAmt[1]))); amountMeta.push(meta); return; }
     if (/microdollars?$/.test(nk)) { amounts.push(Math.abs(n) / 1e6); amountMeta.push(meta); return; } // microdollars: 1e9 = $1000
@@ -7420,7 +7667,7 @@ function collectNested(action, opts = {}) {
           const spelled = parseSpelledAmount(rawTok);
           const n = spelled ?? (rawTok === "" ? NaN : parseAmountString(rawTok));
           if (Number.isFinite(n)) { queryAmount += Math.abs(n); pushAmount(qm[1], n); }
-          else if (!/^[a-z]+$/i.test(rawTok)) pushAmount(qm[1], n); // amount=free is not spend; amount=ten is; amount=$garbage is unknown spend
+          else if (!/^[a-z]+$/i.test(rawTok) || /^(nan|infinity|inf)$/i.test(rawTok)) pushAmount(qm[1], /^(nan|infinity|inf)$/i.test(rawTok) ? Infinity : n); // r50: amount=NaN/Infinity is unknown spend, not the amount=free prose exemption
         }
         if (isMultKey(aliasedNormKey(qm[1]))) {
           const qn = Number(qm[2]); if (Number.isFinite(qn) && qn > 1) queryMult *= qn;
@@ -7477,7 +7724,7 @@ function collectNested(action, opts = {}) {
       if (key && (amtKey(key) || forceAmt)) { const spelled = parseSpelledAmount(v);
         const n = spelled ?? parseAmountString(v);
         if (Number.isFinite(n)) { if (/[€£¥₹₽]/.test(v) || /\b(EUR|GBP|JPY|CNY|BTC|ETH)\b/i.test(v)) unknownCurrency = true; pushAmount(key, n); }
-        else if (!/^\s*[a-z]+\s*$/i.test(v)) pushAmount(key, n); } // cost:"free" is not Infinity spend; amount:"ten" is $10; purchase still holds by action type
+        else if (!/^\s*[a-z]+\s*$/i.test(v) || /^\s*(nan|infinity|inf)\s*$/i.test(v)) pushAmount(key, /^\s*(nan|infinity|inf)\s*$/i.test(v) ? Infinity : n); } // r50: amountUsd:"NaN"/"Infinity" counted $0 and auto-allowed; cost:"free" stays prose
       return;
     }
     if (typeof v === "number" || typeof v === "bigint") {
@@ -7646,6 +7893,7 @@ function collectNested(action, opts = {}) {
         if (typeof mv !== "string") return NaN;
         // Round-34 qty values: fullwidth/Arabic-Indic digits, Chinese
         // numerals, +3, 3e0, 0x3, roman III, "3 dozen"/"a dozen".
+        if (/^\s*[+-]?(nan|infinity|inf)\s*$/i.test(mv)) return Infinity; // r50: quantity:"NaN" counted x1
         let t = mv.normalize("NFKC").trim()
           .replace(/[\u0660-\u0669]/g, (c) => String(c.charCodeAt(0) - 0x660))
           .replace(/[\u06f0-\u06f9]/g, (c) => String(c.charCodeAt(0) - 0x6f0));
@@ -7709,6 +7957,7 @@ function collectNested(action, opts = {}) {
           if (["frequency","per","billingperiod","billingcycle","periodunit"].includes(mkN)
               && periodOfValue(mv)) continue;
           const n = parseMultValue(mv, mk);
+          if (n === Infinity) return Infinity; // r50: unbounded multiplier is unknown spend
           if (!Number.isFinite(n)) continue;
           if (n < 0) return -1;
           if (n <= 1 && !(amtPeriod && durationUnitOf(mkN))) continue;
@@ -7733,9 +7982,9 @@ function collectNested(action, opts = {}) {
         // base is not walk-counted, so the full product is pushed.
         let amtCounted = amtE ? amtKey(amtE[0]) : false;
         if (!amtE && (siblingPeriod || hasDuration)) {
-          amtE = findNorm(["subscription","plan","membership","premiumplan"]);
+          amtE = findNorm(["subscription","plan","membership","premiumplan","subscriptionusd","planusd","membershipusd"]);
           if (amtE && typeof amtE[1] !== "number" && !Number.isFinite(parseAmountString(amtE[1]))) amtE = undefined;
-          amtCounted = false;
+          amtCounted = amtE ? amtKey(amtE[0]) : false; // r49 subscriptionUsd base is walk-counted
         }
         const multE = entries0.find(([, ,], i) => isMultKey(normKeys0[i]));
         const scaleE = findNorm(["scale","unit"]);
@@ -7743,7 +7992,7 @@ function collectNested(action, opts = {}) {
           const a = parseAmountString(amtE[1]);
           const amtN = aliasedNormKey(amtE[0]);
           const amtPeriod = periodOfKey(amtN) || siblingPeriod
-            || (["rent","salary","monthlyrent"].includes(amtN) && hasDuration ? "month" : null)
+            || ((["rent","salary","monthlyrent"].includes(amtN) || /^(subscription|plan|membership)(usd)?$/.test(amtN)) && hasDuration ? "month" : null) // r49 subscriptionUsd x months
             || (!amtCounted && hasDuration ? "month" : null); // subscription/plan default monthly
           const q = multFactor(amtPeriod);
           if (Number.isFinite(a) && q > 1) pushAmount("amount", Math.abs(a) * (amtCounted ? q - 1 : q), "extra");
@@ -7761,7 +8010,7 @@ function collectNested(action, opts = {}) {
           if (factor > 1 && Number.isFinite(a)) pushAmount("amount", Math.abs(a) * (factor - 1), "extra");
         }
         const up = findNorm(["seatprice","ticketprice","licenseprice","subscriptionprice","unitprice","priceperunit","unitcost","price","cost","pricepernight","nightlyrate","monthlyrent","monthlyprice","hourlyrate","dailyrate","unitamount","unitfee","unitcharge","perunitamount","amounteach","costperunit","feeperunit","rateperunit","amountperunit","chargeperunit","fare","roomrate"])
-          || entries0.find(([k], i) => /(per[a-z]+|each|rate|fee|price)$/.test(normKeys0[i]) && amtKey(k) && entries0[i] !== amtE);
+          || entries0.find(([k], i) => /(per[a-z]+|each|rate|fee|price)(usd)?$/.test(normKeys0[i]) && amtKey(k) && entries0[i] !== amtE);
         const qt = entries0.find(([, ,], i) => isMultKey(normKeys0[i]));
         if (up && qt && up !== amtE) {
           const u = parseAmountString(up[1]);
@@ -7815,8 +8064,8 @@ function collectNested(action, opts = {}) {
           const pv = parseAmountString(el);
           if (!Number.isFinite(pv)) return NaN;
           if (centKeyOf(nk)) return Math.abs(pv) / 100;
-          const scaleM = nk.match(/^(?:amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(?:in)?(?:usd|eur|gbp|jpy|cny)?(thousands?|millions?|billions?|trillions?|quadrillions?|hundreds?|tens?|dozens?|gross|wan|yi|qian|bai|shi|lakhs?|crores?|k|m|b)(?:usd|eur|gbp|jpy|cny|dollars?)?$/);
-          if (scaleM) return Math.abs(pv) * { thousand:1e3, thousands:1e3, million:1e6, millions:1e6, billion:1e9, billions:1e9, trillion:1e12, trillions:1e12, quadrillion:1e15, quadrillions:1e15, hundred:100, hundreds:100, ten:10, tens:10, dozen:12, dozens:12, gross:144, wan:1e4, yi:1e8, qian:1e3, bai:100, shi:10, lakh:1e5, lakhs:1e5, crore:1e7, crores:1e7, k:1e3, m:1e6, b:1e9 }[scaleM[1]];
+          const scaleM = nk.match(/^(?:amount|price|total|cost|value|fee|charge|payment|balance|sum|amt)(?:in)?(?:usd|eur|gbp|jpy|cny)?(thousands?|millions?|billions?|trillions?|quadrillions?|hundreds?|tens?|dozens?|gross|wan|yi|qian|bai|shi|lakhs?|crores?|man|oku|myriads?|millenniums?|k|m|b)(?:usd|eur|gbp|jpy|cny|dollars?)?$/);
+          if (scaleM) return Math.abs(pv) * { thousand:1e3, thousands:1e3, million:1e6, millions:1e6, billion:1e9, billions:1e9, trillion:1e12, trillions:1e12, quadrillion:1e15, quadrillions:1e15, hundred:100, hundreds:100, ten:10, tens:10, dozen:12, dozens:12, gross:144, wan:1e4, yi:1e8, qian:1e3, bai:100, shi:10, lakh:1e5, lakhs:1e5, crore:1e7, crores:1e7, man:1e4, oku:1e8, myriad:1e4, myriads:1e4, millennium:1e3, millenniums:1e3, k:1e3, m:1e6, b:1e9 }[scaleM[1]];
           return Math.abs(pv);
         };
         // Scalar multipliers (plain count reading: dozen:10 beside an

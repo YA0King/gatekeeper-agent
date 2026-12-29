@@ -18,6 +18,27 @@ const AUDIT_PATH = process.env.GATEKEEPER_AUDIT || "audit.jsonl";
 // EXECUTOR CONTRACT: snapshot the action with snapshotAction() and execute
 // THAT frozen copy — executing the raw object reopens getter/mutation TOCTOU.
 const GATE_OPTS = new Set(["policy","shadowPolicy","log","identity"]);
+// Round-50: redact only the free-text parts of a verdict. Running the
+// whole verdict through redact() let its split-secret residue scan
+// blank decision/codes/hash on a hash-dependent ~3% of holds — the
+// CLI then saw neither deny nor require_approval and exited 0.
+// Structural fields (enum decision/codes, seq, chain hash, snapshot
+// digest) are not secret material and pass through verbatim.
+function verdictOut(verdict, extra = {}) {
+  const { shadow, ...rest } = extra;
+  return {
+    decision: ["allow","require_approval","deny"].includes(verdict.decision) ? verdict.decision : "deny",
+    // Per-reason redact: whole-array redact blanked every reason
+    // when one was secret-shaped (gate-generated reasons are already
+    // redactString'd at creation; this is the exit-boundary pass).
+    reasons: (Array.isArray(verdict.reasons) ? verdict.reasons : [])
+      .map((x) => { const r = redact(String(x)); return typeof r === "string" ? r : "[REDACTED]"; }),
+    codes: Array.isArray(verdict.codes) ? verdict.codes.filter((c) => /^[A-Z][A-Z0-9_]{1,40}$/.test(c)) : [],
+    ...(shadow ? { shadow: { decision: ["allow","require_approval","deny"].includes(shadow.decision) ? shadow.decision : "deny",
+      wouldChange: !!shadow.wouldChange, wouldLoosen: !!shadow.wouldLoosen } } : {}),
+    ...rest,
+  };
+}
 const CREATE_GATE_OPTS = new Set([...GATE_OPTS, "maxActionsPerMinute","maxSpendUsdPerHour","maxEgressBytesPerMinute","now"]);
 // Round-38: ONE total scan deadline spans evaluate + audit append
 // (redact/scan inside) + final redact; phases no longer each mint 5s.
@@ -68,7 +89,7 @@ async function gateInner(rawAction, opts = {}, precomputed = null) { // precompu
     });
     if (!entry || entry.seq < 0 || !Number.isSafeInteger(entry.seq) || !/^[0-9a-f]{64}$/.test(entry.hash || ""))
       throw new Error("audit append did not return a committed entry");
-    return redact({ ...verdict, ...(shadow ? { shadow } : {}), seq: entry.seq, hash: entry.hash, snapshotDigest: snapshotDigestOf(action) });
+    return verdictOut(verdict, { ...(shadow ? { shadow } : {}), seq: entry.seq, hash: entry.hash, snapshotDigest: snapshotDigestOf(action) });
   } catch {
     return { decision: "deny", reasons: ["audit log unavailable (fail-closed: unlogged actions do not run)"], codes: ["AUDIT_UNAVAILABLE"] };
   }
@@ -339,9 +360,9 @@ export function createGate(opts = {}) {
       else { spendSuppressed = 0; egressSuppressed = 0; }
       const holdCount = holdKind === "spend" ? spendSuppressed : egressSuppressed;
       if (holdKind && holdCount > 1)
-        return redact({ ...verdict,
-          reasons: [...verdict.reasons, `${holdKind} velocity hold (${holdCount} held since crossing, audit-logged at crossing)`],
-          snapshotDigest: snapshotDigestOf(snap) });
+        return verdictOut({ ...verdict,
+          reasons: [...verdict.reasons, `${holdKind} velocity hold (${holdCount} held since crossing, audit-logged at crossing)`] },
+          { snapshotDigest: snapshotDigestOf(snap) });
       // Reserve the spend synchronously BEFORE awaiting the audit append:
       // concurrent gate() calls must see each other's spend, or all of
       // them pass the cap check during the await window.
@@ -397,7 +418,7 @@ export function createGate(opts = {}) {
           // live in t-order (a bare push parked it behind future
           // stamps where head-prune could not reach it in order).
           stampHead = restamp(stamps, stampHead, stampEntry, 60_000, () => {}); } }
-      return redact({ ...verdict, ...(shadow ? { shadow } : {}), seq: entry.seq, hash: entry.hash, snapshotDigest: snapshotDigestOf(snap) });
+      return verdictOut(verdict, { ...(shadow ? { shadow } : {}), seq: entry.seq, hash: entry.hash, snapshotDigest: snapshotDigestOf(snap) });
   };
   const gateObj = {
     gate(rawAction) { // round38 total deadline across evaluate+audit+redact (closure, destructuring-safe)
@@ -807,6 +828,7 @@ async function main() {
       : await gate(action, { log, identity, policy: cliPolicy ?? (mode === "--demo" ? DEMO_POLICY : DEFAULT_POLICY) });
     if (v.decision === "deny") worst = Math.max(worst, 4);
     else if (v.decision === "require_approval") worst = Math.max(worst, 3);
+    else if (v.decision !== "allow") worst = Math.max(worst, 4); // r50: unknown/mangled decision is never exit 0
     const type = clean(redact(String(action?.type ?? "unknown"))).slice(0, 64);
     if (jsonOut) out(JSON.stringify({ type, decision: v.decision, codes: v.codes, reasons: v.reasons, seq: v.seq ?? null,
       identity: identity.mode, authenticated: identity.authenticated, identitySource: identity.source, agentDid: identity.agentDid ? redact(identity.agentDid) : null }));

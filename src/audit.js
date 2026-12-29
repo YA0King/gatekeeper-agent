@@ -46,6 +46,27 @@ function releaseAnchorLock(lock) {
   } catch {}
 }
 
+// Round-50 Windows path differentials: an audit/anchor path naming a
+// reserved device (NUL/CON/PRN/AUX/COM1-9/LPT1-9, any extension), an
+// NTFS alternate data stream (audit.jsonl:hidden — the chain lands in
+// a stream the operator's plain file view shows as empty), or a
+// segment with trailing dots/spaces (Win32 strips them, so
+// "audit.jsonl " and "audit.jsonl" are one file but two lock names)
+// must refuse on every platform, not just Windows.
+export function assertSafeStorePath(path, label = "audit") {
+  const segs = String(path).split(/[\\/]+/).filter(Boolean);
+  for (const seg of segs) {
+    if (/[. ]$/.test(seg) && seg !== "." && seg !== "..")
+      throw new TypeError(`${label} path segment '${seg.slice(0, 64)}' has a trailing dot/space (Windows strips it; fail-closed)`);
+    const stem = seg.split(".")[0].toUpperCase();
+    if (["CON","PRN","AUX","NUL"].includes(stem) || /^(COM|LPT)[1-9]$/.test(stem))
+      throw new TypeError(`${label} path names a Windows reserved device '${seg.slice(0, 64)}' (fail-closed)`);
+  }
+  const last = segs.at(-1) || "";
+  const driveColon = /^[a-zA-Z]:$/.test(segs[0] || "");
+  if (last.includes(":") && !(driveColon && segs.length === 1))
+    throw new TypeError(`${label} path contains ':' in its final segment (NTFS alternate data stream; fail-closed)`);
+}
 const GENESIS = "0".repeat(64);
 // Round-46 B4: stored identity/reason/type fields strip the full
 // invisible/bidi set (LRM/RLM/ALM, deprecated format controls,
@@ -167,6 +188,7 @@ export class AuditLog {
     if (path !== null && path !== undefined && typeof path !== "string") throw new TypeError("audit path must be a string or null");
     if (typeof path === "string" && !path.trim())
       throw new TypeError("audit path must not be empty/whitespace (config fail-closed: pass null for the in-memory log, never a silent one)");
+    if (typeof path === "string") assertSafeStorePath(path, "audit");
     opts = opts ?? {};
     if (typeof opts !== "object" && typeof opts !== "string") throw new TypeError("AuditLog opts must be an object or key string (config fail-closed)");
     if (Array.isArray(opts)) throw new TypeError("AuditLog opts must be an object or key string (config fail-closed)");
@@ -481,7 +503,9 @@ export class AuditLog {
           for (const [k, x] of Object.entries(v)) { leaves.push({ s: k, frag: false, key: true }); walk(x, d + 1, frag); } };
       const entryLeaves = (e) => {
         const before = leaves.length;
-        if (typeof e.agentDid === "string") leaves.push({ s: e.agentDid, frag: false });
+        // Synthetic placeholder is not attacker-controlled; joining it
+        // with keys manufactured a false secret (round50 r11-2).
+        if (typeof e.agentDid === "string" && e.agentDid !== "offline:no-did") leaves.push({ s: e.agentDid, frag: false });
         walk(e.action); walk(e.reasons);
         if (typeof e.approver === "string") leaves.push({ s: e.approver, frag: false });
         return leaves.slice(before);
@@ -955,6 +979,7 @@ export class AuditLog {
 // volume/account) or it is only a second copy, not an anchor.
 export function fileAnchorSink(path) {
   if (typeof path !== "string" || !path) throw new TypeError("anchor path must be a non-empty string");
+  assertSafeStorePath(path, "anchor");
   return {
     put(cpIn) {
       // Whitelist + snapshot once: extra fields / flipping getters /
@@ -1001,6 +1026,13 @@ export function fileAnchorSink(path) {
         const same = existing.find((x) => x.entries === cp.entries);
         if (same && same.head !== cp.head) throw new Error("anchor checkpoint fork refused (same entries, different head, fail-closed)");
       }
+      // r49 fencing: a holder paused >30s (GC/VM suspend) had its
+      // lock stolen, then wrote a rollback anchor over the stealer's
+      // newer one and bricked the file non-monotonic. Assert we
+      // still own the lock and the file did not grow since the
+      // monotonic check before writing.
+      { let cur = null; try { cur = readRegularSync(lock.lockPath, 4096); } catch {}
+        if (cur !== lock.token) throw new Error("anchor lock lost (stolen as stale) — refusing to write (fail-closed fencing)"); }
       const anchorExisted = existsSync(path);
       const fd = openRegularSync(path, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND, 0o600);
       if (!anchorExisted) fsyncDirSync(path);
@@ -1017,6 +1049,7 @@ export function fileAnchorSink(path) {
 }
 export function readAnchors(path) {
   if (typeof path !== "string" || !path) throw new TypeError("anchor path must be a non-empty string");
+  assertSafeStorePath(path, "anchor");
   if (!existsSync(path)) return [];
   // Same symlink rule as the sink: readAnchors must not follow a link
   // the sink would refuse to write through.
