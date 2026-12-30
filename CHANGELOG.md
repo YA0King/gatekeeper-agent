@@ -1,5 +1,28 @@
 # Changelog
 
+## Rounds 50-57 (2026-12-30/31, self-audit)
+- Verdict enum survives redact residue (decision/codes never blanked); NaN/Infinity amount strings are unknown spend, not $0.
+- Bare host with path/query/fragment/userinfo is not truncated to approval; huge dotted host is not quadratic and does not burn the scan budget on benign shape; budget-truncated scan results do not poison module caches.
+- Sensitive paths: registry hives, keytab, dumps, CLI credential stores, ADS streams, 8.3 aliases, matrix traversal, Windows device names in read paths (lookalikes pass).
+- Encoded secrets: Morse/Braille and spaced hex hold and redact (benign prose passes); case-transformed base64 layer and chunk-order-reversed secret hold and redact; BIP39 abbreviated (first-4-letter) mnemonic holds and redacts.
+- Self-approval: DID-URL aliases and DID/bare-name aliases refused, quota shares one bucket; distinct approver can still approve.
+- Windows input: BOM/UTF-16 via parseActionJson and CLI stdin/policy; CONIN$/CONOUT$/COM0/superscript device names and non-final ADS refused.
+- False-positive guard: benign hotel sentence allows.
+- Test runner: serial mode now runs every file and aggregates failures (`--bail` restores stop-at-first-failure), so one environment-sensitive perf threshold no longer hides later files. Known residual on a shared 1.5-CPU VM: the r25B-5 400-token perf threshold (1500ms) can exceed budget under load; correctness assertions in that test still pass.
+- Tests 611 -> 632 (round50: 10, round51: 4, round52: 5, round54: 1, round57: 1).
+
+## Round 49 (2026-12-26, hunters A/B/C)
+- Spend accounting: usd-suffixed unit/period amounts (unitPriceUsd x quantity, monthlyUsd x months, annualUsd, subscriptionUsd) counted in full (were single-price or 0 — reserveSpend cap bypass).
+- Amount: currency words (kroner/toman/afghani/... + xpf/byr codes), scale words man/oku/myriad/millennium, valued units shares/stocks/miles/robux/vbucks hold.
+- Sensitive paths: plural/stem forms (credit_cards.csv, seed_phrases.txt, keys.csv, iban.txt, hashes.txt, mysql_dump.sql, pii.csv, customer_list.csv, ssh_config...).
+- Mnemonic separator variants (_ . - : bullet +) hold and redact (underscore-joined phrase leaked verbatim).
+- Labelled PII redact: numeric phone/salary, MAC/IP address keys scrubbed.
+- Vendor prefixes: django-insecure-/phc_/sdk-/sub-c-/fo1_/pa- hold.
+- DoS: wide shared DAG occurrence cap in redact (10-ary depth6 blanked whole instead of >12s audit/redact expansion).
+- Anchor lock fencing: stolen-lock holder refuses to write rollback anchor.
+- Approval per-agent quota keyed by normalized DID (case variants no longer split quota).
+- Tests 603 -> 611 (test/dig-round49-20261226.test.js, 8 tests).
+
 ## Round 48 (2026-12-24)
 - Audit fragment shards: short (6-11 char), lowercase+digit, secret-as-keys, and cross-entry token shards now blank the stored payload (head shard already in chain remains documented residual).
 - SSRF embedded IP anywhere: dotted/dashed quad at any label offset, short 127.1 form, single-number dec/hex/octal address labels, reversed in-addr.arpa.
