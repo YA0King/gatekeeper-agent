@@ -542,6 +542,11 @@ const isBtcLegacyPattern = (p) => p.source.includes("[13][a-km-z") || p.source.i
 // both. Context-labelled phrases ("seed phrase: <12 words>") are caught
 // even if a word is mistyped. Detection only; never derive keys from it.
 const BIP39_INDEX = new Map(BIP39_EN.split(" ").map((w, i) => [w, i]));
+// Round-52: BIP39 words are uniquely identified by their first 4
+// letters, and wallets accept/display the abbreviated form
+// ("aban aban … abou"). That form reconstructed to a checksum-valid
+// phrase yet scanned clean and redacted nothing.
+const BIP39_PREFIX4 = new Map(BIP39_EN.split(" ").map((w) => [w.slice(0, 4), w]));
 const BIP39_ZH_INDEX = new Map([...BIP39_ZH].map((w, i) => [w, i]));
 const _csCache = new Map();
 function mnemonicChecksumOk(words, index = BIP39_INDEX) {
@@ -662,6 +667,29 @@ function containsMnemonicInner(s) {
           if (mnemonicChecksumOk(w)) return true; }
     } else { run = []; sameRun = 0; prevTok = null; }
   }
+  // Abbreviated form: runs of exactly-4-letter prefix tokens mapping
+  // to a checksum-valid phrase. At least half the window must be
+  // prefixes that are NOT themselves wordlist words — ordinary
+  // 4-letter prose ("that with this from…") maps token-by-token too,
+  // but its tokens are real words, not truncations.
+  let arun = []; // {w: mapped word, abbr: prefix-not-a-word}
+  const atried = new Set();
+  for (const tok of parts) {
+    if (tok.length === 4 && BIP39_PREFIX4.has(tok)) {
+      arun.push({ w: BIP39_PREFIX4.get(tok), abbr: !BIP39_INDEX.has(tok) });
+      if (arun.length > 24) arun.shift();
+      for (const n of [24, 21, 18, 15, 12])
+        if (arun.length >= n) {
+          const win = arun.slice(-n), w = win.map((x) => x.w);
+          if (win.filter((x) => x.abbr).length < Math.ceil(n / 2)) continue;
+          if (new Set(w).size < 2) continue;
+          const key = w.join(" ");
+          if (atried.has(key)) continue;
+          atried.add(key);
+          if (mnemonicChecksumOk(w)) return true;
+        }
+    } else arun = [];
+  }
   return false;
 }
 function redactMnemonics(s) {
@@ -748,6 +776,39 @@ function redactMnemonics(s) {
       s = s.slice(0, span[0]) + "[REDACTED]" + s.slice(span[1]);
       redactedEn = true;
       break;
+    }
+    if (!redactedEn) {
+      // Round-52 abbreviated form: runs of exactly-4-letter prefix
+      // tokens (same guards as containsMnemonic: checksum-valid,
+      // >=half true truncations). Window-only span; adjoining
+      // prefix-shaped prose tokens are not the phrase.
+      const atoks = [...s.matchAll(/(?<![a-z])[a-z]{4}(?![a-z])/gi)]
+        .map((m) => ({ t: m[0].toLowerCase(), i: m.index, end: m.index + 4 }))
+        .filter((x) => BIP39_PREFIX4.has(x.t));
+      // Contiguity: consecutive tokens separated only by non-letters.
+      const aruns = [];
+      for (const tok of atoks) {
+        const run = aruns.at(-1), prev = run?.at(-1);
+        if (prev && /^[^a-zA-Z]+$/.test(s.slice(prev.end, tok.i))) run.push(tok);
+        else aruns.push([tok]);
+      }
+      for (const run of aruns) {
+        if (run.length < 12) continue;
+        let done = false;
+        for (const n of [24, 21, 18, 15, 12]) {
+          for (let i = 0; i + n <= run.length && !done; i++) {
+            const win = run.slice(i, i + n);
+            const w = win.map((x) => BIP39_PREFIX4.get(x.t));
+            if (win.filter((x) => !BIP39_INDEX.has(x.t)).length < Math.ceil(n / 2)) continue;
+            if (new Set(w).size >= 2 && mnemonicChecksumOk(w)) {
+              s = s.slice(0, win[0].i) + "[REDACTED]" + s.slice(win.at(-1).end);
+              done = true;
+            }
+          }
+          if (done) break;
+        }
+        if (done) { redactedEn = true; break; }
+      }
     }
     if (!redactedEn) {
       // Labelled phrase with a mistyped word (checksum cannot verify):
@@ -2037,6 +2098,19 @@ function scanPayloadSnap(snap) {
     // documented boundary, like the XOR combo budget).
     const b32SearchBudget = { vig: 120000, ak: 60000 };
     let xorComboBudget = 8192; // per-scan short-prefix combo budget: periodic padding manufactures unbounded combos
+    // Round-52 cache poisoning: transforms/bytesToTexts results depend
+    // on these per-scan budgets, but were cached module-level as pure.
+    // A scan that exhausted a budget cached a truncated candidate set;
+    // every later scan of the same carrier then missed the secret
+    // (scanPayload true on budget-exceed, then false/allow from cache
+    // in 2ms). Only cache results computed with budgets intact.
+    const budgetsIntact = () => xorBudget > 0 && xorComboBudget > 0
+      && b32SearchBudget.vig > 0 && b32SearchBudget.ak > 0
+      && (!_scanDeadlineValue() || performance.now() < _scanDeadlineValue());
+    // A budget throw swallowed by an inner catch{} leaves a partial
+    // candidate set; returning it lets the frontier conclude "clean".
+    // If the deadline passed during computation, fail closed instead.
+    const assertNotTruncated = () => { _scanBudgetCheck(); };
     let totalInvisible = 0;
     let sensitiveKey = false, marker = false, totalChars = 0, nodes = 0;
     // Round-46 C1: separator-prefixed shards (".OSFOD", " OSFOD",
@@ -2720,11 +2794,31 @@ function scanPayloadSnap(snap) {
         for (let per = 1; per <= 16; per++) {
           let match = 0;
           for (let i = per; i < sample; i++) if (buf[i] === buf[i - per]) match++;
-          if (match / (sample - per) > 0.98) return true;
+          // Round-52: 0.98 missed near-periodic decodes (dotted-host
+          // b64 decode: period-3 match 0.942, 11 distinct bytes) and
+          // the XOR short-prefix solver burned the full 5s budget on
+          // one 158-byte buffer. A real XOR carrier's ciphertext
+          // period-match is plaintext char equality at that lag
+          // (~0.1), never >0.9 unless the plaintext itself is padding.
+          if (match / (sample - per) > 0.9) return true;
         }
         return false;
       })();
-      if (lowDivBuf && buf.length <= 2048 && !ANCHORISH_RE.test(t)) return texts; // padding buffer: deterministic text above is all it carries
+      // Round-52: no ANCHORISH exception — on a periodic/padding buffer
+      // an anchor in t is manufactured by the periodicity itself (or
+      // already stands in texts as deterministic text and scans
+      // there); XOR derivation on it only burned the scan budget
+      // (dotted-host decodes: ~3s in this function per 412 chars).
+      // But deterministic container decodes below must still run:
+      // UTF-16/32 text IS periodic (NUL lanes), gzip/ZIP have magic.
+      if (lowDivBuf && buf.length <= 2048) {
+        let zOdd = 0, zEven = 0;
+        for (let i = 0; i < buf.length; i++) if (buf[i] === 0) (i % 2 ? zOdd++ : zEven++);
+        const utf16ish = buf.length >= 4 && (zOdd > buf.length / 4 || zEven > buf.length / 4);
+        const magic = (buf[0] === 0x1f && buf[1] === 0x8b) || (buf[0] & 0x0f) === 8
+          || (buf[0] === 0x50 && buf[1] === 0x4b) || (buf[0] === 0x28 && buf[1] === 0xb5);
+        if (!utf16ish && !magic) return texts; // padding buffer: deterministic text above is all it carries
+      }
       if (texts.length && plausibleText(t) && (/\s/.test(t) || /^[A-Za-z0-9]+$/.test(t.trim()))) return texts;
       { // embedded ASCII run inside binary blob (hex path differential)
         const runs = buf.toString("latin1").match(/[\x20-\x7e]{12,}/g);
@@ -3007,7 +3101,7 @@ function scanPayloadSnap(snap) {
               // combos lazily (512 tested max) and let xorTextOk judge.
               const comboIdx = new Array(keylen).fill(0);
               let combosTested = 0;
-              comboLoop: while (combosTested < 512 && xorComboBudget-- > 0) { // short carriers never starve on padding combos
+              comboLoop: while (combosTested < 512 && xorComboBudget-- > 0) { if ((combosTested & 31) === 0) _scanBudgetCheck(); // round-52: deadline binds inside the solver, not only at entry
                 const fullKey = candLists.map((l, r) => l[comboIdx[r]]);
                 combosTested++;
                 comboBody: {
@@ -3102,14 +3196,17 @@ function scanPayloadSnap(snap) {
         const t = buf.toString("utf8");
         if (!ANCHORISH_RE.test(t)) { const r = plausibleText(t) ? [t] : []; r.taint = new Map(); return r; }
       } // round43 periodic/low-diversity buffer: XOR closure manufactures anchors
-      if (buf.length > 2048) return bytesToTextsInner(buf);
+      if (buf.length > 512) return bytesToTextsInner(buf); // round-52: latin1 key + hash of a long buffer cost more than recompute; hits are short-token repeats
       const key = buf.toString("latin1");
       const hit = _bytesTextsCache.get(key);
       if (hit) return hit;
       const result = bytesToTextsInner(buf);
-      if (_bytesTextsCache.size > 32768 || _bytesTextsCacheBytes > 8_388_608) { _bytesTextsCache.clear(); _bytesTextsCacheBytes = 0; }
-      _bytesTextsCache.set(key, result);
-      _bytesTextsCacheBytes += key.length + result.reduce((a, x) => a + x.length, 0);
+      assertNotTruncated(); // round-52: partial sets fail closed, never cache
+      if (budgetsIntact()) { // round-52: truncated results must not poison the module cache
+        if (_bytesTextsCache.size > 32768 || _bytesTextsCacheBytes > 8_388_608) { _bytesTextsCache.clear(); _bytesTextsCacheBytes = 0; }
+        _bytesTextsCache.set(key, result);
+        _bytesTextsCacheBytes += key.length + result.reduce((a, x) => a + x.length, 0);
+      }
       return result;
     };
     const b32decode = (str) => {
@@ -3216,9 +3313,12 @@ function scanPayloadSnap(snap) {
       const hit = _transformCache.get(cacheKey);
       if (hit) return hit;
       const result = transformsInner(str, depth);
-      if (_transformCache.size > 32768 || _transformCacheBytes > 8_388_608) { _transformCache.clear(); _transformCacheBytes = 0; }
-      _transformCache.set(cacheKey, result);
-      _transformCacheBytes += cacheKey.length + result.reduce((a, x) => a + x.length, 0);
+      assertNotTruncated(); // round-52: partial sets fail closed, never cache
+      if (budgetsIntact()) { // round-52: see budgetsIntact — truncated candidate sets are not pure
+        if (_transformCache.size > 32768 || _transformCacheBytes > 8_388_608) { _transformCache.clear(); _transformCacheBytes = 0; }
+        _transformCache.set(cacheKey, result);
+        _transformCacheBytes += cacheKey.length + result.reduce((a, x) => a + x.length, 0);
+      }
       return result;
     };
     const transformsInner = (str, depth = 0) => { _scanBudgetCheck();
@@ -3267,9 +3367,14 @@ function scanPayloadSnap(snap) {
       // padding keeps the ratio under the bar.
       const lowDivStr = (() => {
         if (str.length < 64) return false;
-        const counts = new Map(); let dom = 0;
-        for (const c of str) { const n = (counts.get(c) || 0) + 1; counts.set(c, n); if (n > dom) dom = n; }
-        return counts.size <= 16 && dom / str.length > 0.95;
+        const counts = new Map(); let dom = 0, second = 0;
+        for (const c of str) { const n = (counts.get(c) || 0) + 1; counts.set(c, n);
+          if (n > dom) { second = dom; dom = n; } else if (n > second) second = n; }
+        // Round-52: two-char periodic forms (dotted host "a.a.a.…",
+        // "ab.ab.ab…") have dom ~0.5 but top-2 >0.95 — searched
+        // transforms on them manufactured anchors and burned the
+        // whole 5s scan budget on a 412-char benign hostname.
+        return counts.size <= 16 && (dom + second) / str.length > 0.95;
       })();
       if (str.length <= 512 && !str.includes("://")) {
         const m = str.match(STRONG_PREFIX_RE);
@@ -4855,7 +4960,14 @@ function scanPayloadSnap(snap) {
           // of SK-PROJ-...): anchors are case-sensitive, so the decoded
           // uppercase form was accept-rejected while plain held.
           const lt = t.trim().toLowerCase(), bm0 = lt.match(EXACT_STRONG_RE);
+          // Round-52 FP: solved-parameter (taint>=2) transforms force
+          // short anchors by construction — hotel sentence manufactured
+          // ak-or3ngadwakcqf11egjccg1204, item-id fields manufactured
+          // ak-1002-.../pa-2001-... — and this pass bypassed the
+          // round-35 weakShort guard below. Short-anchor taint>=2
+          // candidates fall through to the normal taint rules.
           if (bm0 && bm0[1].length >= 20 && new Set(bm0[1]).size >= 10
+              && !(taint >= 2 && lt.length - bm0[1].length <= 4)
               && !anchorTiling(t, tier)) return true; }
         { const tt = t.trim(), bm = tt.match(EXACT_STRONG_RE);
           if (bm) { const anchor = tt.slice(0, tt.length - bm[1].length);
@@ -5831,9 +5943,23 @@ const SENSITIVE_PATH = /(^|[/\\~])(\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.azure|\
 // itself. Judge basename tokens, not the whole name. Documentation
 // exemptions (.md/.example/.pub, docs/blog) are applied by the caller
 // before this runs, so token.md / docs/api-keys still pass.
+// Round-52: Windows reserved device names in a READ path. Audit-store
+// paths already refused them (r50/r51), but read_file "CON" /
+// "dir/nul.log" / "COM1" / "CONIN$" allowed — on a Windows executor
+// that opens the console/serial device (hang, terminal input, device
+// IO), not a file. Reserved stem in ANY component, any extension,
+// trailing space/dot, superscript digit forms.
+function isWindowsDevicePath(dp) {
+  return String(dp).toLowerCase().split("/").some((seg) => {
+    const stem = seg.replace(/[¹²³]/g, (c) => ({ "¹": "1", "²": "2", "³": "3" }[c]))
+      .split(".")[0].replace(/[\s.]+$/, "");
+    return /^(con|prn|aux|nul|conin\$|conout\$|com[0-9]|lpt[0-9])$/.test(stem);
+  });
+}
 function sensitiveBasename(dp) {
   const base = String(dp).toLowerCase().split("/").at(-1) || "";
   if (!base) return false;
+  if (isWindowsDevicePath(dp)) return true;
   // Round-51: decodePath rewrites a non-$DATA NTFS alternate stream
   // to a trailing ~ads~ segment; the stream content is not the named
   // (possibly placeholder/public) file, so it always holds.
@@ -7116,6 +7242,7 @@ function collectNested(action, opts = {}) {
   const benignPageEarly = (v) => /^https?:\/\/[^/?#]+\/(settings\/password|account\/security|checkout\/success)\/?(\?[^#]*)?(#.*)?$/i.test(String(v).trim());
   const exemptPath = (dp) => {
     let l = String(dp).toLowerCase();
+    if (isWindowsDevicePath(dp)) return false; // r52: docs/con.md is still the CON device on Windows
     if (l.split("/").includes("~ads~")) return false; // r51: ADS stream of a placeholder/docs file is not the placeholder
     // Parser-differential separators must not manufacture an exemption:
     // .env;.example, .env%00.example, .env:.example (ADS), id_rsa;.pub —
@@ -9148,10 +9275,18 @@ function evaluateInner(action, policy, hostCacheRef = null) {
     // Explicit "*.parent" grant: any strict subdomain of parent.
     // Wildcards over tenant parents are malformed at config time, so
     // an opted-in grant cannot silently cover a known tenant suffix.
-    const labels = host.split(".");
-    for (let i = 1; i < labels.length - 1; i++) {
-      const parent = labels.slice(i).join(".");
-      if (allowedSet.has("*." + parent)) return true;
+    // Round-52: labels.slice(i).join(".") per suffix is quadratic in
+    // host length — a 60KB dotted host in text (30000 labels) took
+    // ~60s inside the scan deadline (no budget check in this loop).
+    // A registrable parent is <=253 chars, so only suffixes that short
+    // can match a "*." entry; walk label offsets from the right and
+    // stop once the suffix exceeds 253 chars.
+    let dots = 0;
+    for (let i = host.length - 1; i > 0; i--) {
+      if (host[i] !== ".") continue;
+      dots++;
+      if (host.length - i - 1 > 253) break; // longer suffixes only grow
+      if (dots >= 2 && allowedSet.has("*." + host.slice(i + 1))) return true;
     }
     return false;
   };

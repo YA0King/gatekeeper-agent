@@ -101,7 +101,7 @@ function approvalDigest(value) {
 // Identity normalization shared by self-approval and per-agent quota
 // (r49 case, r50 percent-encoding / DID-URL suffix / tag chars):
 // every spelling of the same DID must land in one bucket.
-function normIdentityId(x) {
+function decodedIdentityId(x) {
   let s = String(x).trim();
   // Decode to a fixed point (r50 round-2 mutations: double-encoded
   // agent%2531, fullwidth ％31, encoded suffix agent1%23key1 all
@@ -116,7 +116,25 @@ function normIdentityId(x) {
   }
   s = s.split(/[#?;]/)[0]; // DID-URL fragment/query/params name the same DID
   if (/^did:/i.test(s)) s = s.replace(/^(did:[^:]+:[^/]+)\/.*$/i, "$1").replace(/\/$/, "");
-  return skeleton(s.normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFKC")).toLowerCase().replace(/[^a-z0-9]/g, "");
+  return s;
+}
+function normIdentityId(x) {
+  return skeleton(decodedIdentityId(x).normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFKC")).toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+// Round-52: agent registered bare ("agent1") self-approved as
+// "did:x:agent1#k" — the DID method-specific id IS the bare id in
+// deployments that register agents by local name. Self-approval
+// (deny-side only; consume binding unchanged) compares alias sets:
+// full normalized form, DID method-specific id, last colon segment.
+function identityAliases(x) {
+  const s = decodedIdentityId(x);
+  const out = new Set();
+  const add = (v) => { const n = normIdentityId(v); if (n) out.add(n); };
+  add(s);
+  const did = /^did:[^:]+:(.+)$/i.exec(s);
+  if (did) add(did[1]);
+  if (s.includes(":")) add(s.split(":").pop());
+  return out;
 }
 
 export class ApprovalStore {
@@ -283,9 +301,8 @@ export class ApprovalStore {
     // NFD + strip combining marks BEFORE skeleton/NFKC: "a\u0301gent"
     // NFKC-composes to "\u00e1gent" and the mark survives as a letter
     // that [^a-z0-9] then deletes, dodging the self-approval check.
-    const normId = normIdentityId; // r50: see normIdentityId
     if (p.agentDid && (p.agentDid === approverB.trim()
-        || (normId(p.agentDid) && normId(p.agentDid) === normId(approverB))))
+        || [...identityAliases(p.agentDid)].some((a) => identityAliases(approverB).has(a))))
       return { ok: false, why: "agent cannot approve its own action (self-approval, alias-normalized)" };
     const cleaned = approverB.replace(/[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u206f\u2800\u3164\ufe00-\ufe0f\ufeff\uffa0]|[\u{E0000}-\u{E0FFF}]/gu, "").trim(); // round46 B4 full invisible set
     if (!cleaned) return { ok: false, why: "approver identity empty after control-character cleaning" };
