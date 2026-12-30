@@ -53,19 +53,29 @@ function releaseAnchorLock(lock) {
 // segment with trailing dots/spaces (Win32 strips them, so
 // "audit.jsonl " and "audit.jsonl" are one file but two lock names)
 // must refuse on every platform, not just Windows.
+// Round-51 mutations: CONIN$/CONOUT$ and COM0/LPT0/superscript
+// COM¹²³/LPT¹²³ are reserved too (Microsoft naming rules); a colon in
+// ANY segment is an ADS/device-stream (dir:stream/audit.jsonl,
+// CON:stream/x slipped past the final-segment-only check); the stem
+// check must strip trailing spaces/dots first ("con .txt" is CON);
+// a final "." / ".." segment names a directory, not the log file,
+// and its lock name ("audit.jsonl/..lock") can never be created.
 export function assertSafeStorePath(path, label = "audit") {
   const segs = String(path).split(/[\\/]+/).filter(Boolean);
-  for (const seg of segs) {
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
     if (/[. ]$/.test(seg) && seg !== "." && seg !== "..")
       throw new TypeError(`${label} path segment '${seg.slice(0, 64)}' has a trailing dot/space (Windows strips it; fail-closed)`);
-    const stem = seg.split(".")[0].toUpperCase();
-    if (["CON","PRN","AUX","NUL"].includes(stem) || /^(COM|LPT)[1-9]$/.test(stem))
+    const stem = seg.split(/[.:\/\\]/)[0].replace(/[. ]+$/, "").toUpperCase();
+    if (["CON","PRN","AUX","NUL","CONIN$","CONOUT$"].includes(stem)
+        || /^(COM|LPT)([0-9]|[¹²³])$/.test(stem))
       throw new TypeError(`${label} path names a Windows reserved device '${seg.slice(0, 64)}' (fail-closed)`);
+    if (seg.includes(":") && !(i === 0 && /^[a-zA-Z]:$/.test(seg)))
+      throw new TypeError(`${label} path segment '${seg.slice(0, 64)}' contains ':' (NTFS alternate data stream; fail-closed)`);
   }
   const last = segs.at(-1) || "";
-  const driveColon = /^[a-zA-Z]:$/.test(segs[0] || "");
-  if (last.includes(":") && !(driveColon && segs.length === 1))
-    throw new TypeError(`${label} path contains ':' in its final segment (NTFS alternate data stream; fail-closed)`);
+  if (last === "." || last === "..")
+    throw new TypeError(`${label} path ends in '${last}' (names a directory, not a log file; fail-closed)`);
 }
 const GENESIS = "0".repeat(64);
 // Round-46 B4: stored identity/reason/type fields strip the full

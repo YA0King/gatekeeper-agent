@@ -612,12 +612,22 @@ async function main() {
   // Parse/validate input BEFORE loading the log or authenticating:
   // malformed input must fail fast without network/auth side effects.
   let actions = null;
+  // Round-51 Windows input differentials: PowerShell 5.1 pipes and
+  // Notepad-saved policy files are UTF-16LE with BOM (UTF-16BE also
+  // seen); decoding them as UTF-8 exit-2'd every action. Decode by
+  // BOM only — unmarked input stays UTF-8, and the decoded text goes
+  // through the same strict parseActionJson guards.
+  const decodeTextBuffer = (buf) => {
+    if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) return buf.subarray(2).toString("utf16le");
+    if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) return Buffer.from(buf.subarray(2)).swap16().toString("utf16le");
+    return buf.toString("utf8");
+  };
   if (mode === "--demo") actions = DEMO_ACTIONS;
   else if (mode === "--stdin") {
     const { text, oversized } = await new Promise((res) => { const chunks = []; let bytes = 0, over = false;
       process.stdin.on("data", (c) => { if (over) return; bytes += c.length; // 5MB means bytes, not UTF-16 code units
         if (bytes > 5_000_000) { over = true; chunks.length = 0; process.stdin.destroy(); } else chunks.push(c); });
-      const done = () => res({ text: Buffer.concat(chunks).toString("utf8"), oversized: over });
+      const done = () => res({ text: decodeTextBuffer(Buffer.concat(chunks)), oversized: over });
       process.stdin.on("end", done); process.stdin.on("close", done); });
     // Oversized input is rejected as a whole: never gate (or audit) the
     // complete-looking prefix that arrived before the limit tripped.
@@ -664,7 +674,7 @@ async function main() {
       const lst = fs.lstatSync(policySource);
       if (lst.isSymbolicLink() || !lst.isFile() || lst.size > 1_048_576)
         throw new Error("policy path is not a regular file <=1MB");
-      cliPolicy = parseActionJson(fs.readFileSync(policySource, "utf8").replace(/^\uFEFF/, ""));
+      cliPolicy = parseActionJson(decodeTextBuffer(fs.readFileSync(policySource)));
     } catch { console.error("[gatekeeper] policy file unreadable, not a regular file <=1MB, or invalid JSON (refusing to fall back to defaults)"); return 2; }
     const bad = (why) => { console.error("[gatekeeper] malformed policy file: " + why + " (exit 2, refusing to guess)"); };
     if (!cliPolicy || typeof cliPolicy !== "object" || Array.isArray(cliPolicy)) { bad("top level must be an object"); return 2; }

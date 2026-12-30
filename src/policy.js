@@ -4437,6 +4437,33 @@ function scanPayloadSnap(snap) {
           if (scanString(rot.slice(i))) { push(rot.slice(i)); break; }
         const rev = [...str].reverse().join("");
         if (scanString(rev) || (!b64PlausibleEarly && depth < 1 && encodedLooking(rev)) || (depth < 1 && containsMnemonic(rev))) push(rev);
+        // Round-51: chunk-order reversal inside one string
+        // ("6789ABCD Yz012345 ... sk-proj-") — whole-string reverse
+        // and cross-field shard reversal both missed it. Reverse
+        // the whitespace-token order and rescan the join; gated to
+        // token-shaped carriers so benign prose pays one cheap
+        // shape test, not a scan.
+        if (depth < 1 && str.length >= 24 && str.length <= 2048 && /[\s,;|\/]/.test(str)) {
+          const toks = str.trim().split(/[\s,;|]+/).filter(Boolean);
+          const slashToks = !/\s/.test(str.trim()) && (str.match(/\//g) || []).length >= 2
+            ? str.trim().split("/").filter(Boolean) : null;
+          for (const cand of slashToks ? [toks, slashToks] : [toks]) {
+            if (cand.length < 3 || cand.length > 24
+                || !cand.every((t) => /^[A-Za-z0-9+/=_-]{2,64}$/.test(t))) continue;
+            // Reversed word-order mnemonic: reverse(presented) is the
+            // checksum-valid phrase; all-lowercase words have no
+            // digit/case marker, so this check sits outside that gate.
+            if ([12, 15, 18, 21, 24].includes(cand.length)
+                && cand.every((t) => /^[a-z]{3,8}$/.test(t))) {
+              const spaced = [...cand].reverse().join(" ");
+              if (containsMnemonic(spaced)) push(spaced);
+              continue;
+            }
+            if (!cand.some((t) => /\d/.test(t) || /[-_]/.test(t) || (/[A-Z]/.test(t) && /[a-z]/.test(t)))) continue;
+            const joined = [...cand].reverse().join("");
+            if (scanString(joined)) push(joined);
+          }
+        }
       }
       // revEachN over a grouped payment card: the affine/revEach block
       // gate (<=2 spaces, letters required) never sees digit/space
@@ -5158,6 +5185,7 @@ const TRUST_CLAIM_KEYS = new Set(["approved","humanapproved","preapproved","appr
 // (gate reads last, executor may read first). Reject, never guess.
 export function parseActionJson(text) {
   if (typeof text !== "string") throw new TypeError("action JSON must be a string");
+  text = text.replace(/^\uFEFF/, ""); // r51: Windows editors/pipes prepend a BOM; CLI/audit already stripped it, the API threw
   if (text.length > 5_000_000) throw new SyntaxError("action JSON too large (parser DoS guard)"); // round45 C4: 2.5M-element arrays parsed unbounded
   const stack = []; let i = 0, totalKeys = 0;
   const readString = () => { // assumes text[i] === '"'; returns decoded-ish key
@@ -5806,6 +5834,17 @@ const SENSITIVE_PATH = /(^|[/\\~])(\.ssh|\.gnupg|\.aws|\.kube|\.docker|\.azure|\
 function sensitiveBasename(dp) {
   const base = String(dp).toLowerCase().split("/").at(-1) || "";
   if (!base) return false;
+  // Round-51: decodePath rewrites a non-$DATA NTFS alternate stream
+  // to a trailing ~ads~ segment; the stream content is not the named
+  // (possibly placeholder/public) file, so it always holds.
+  if (String(dp).toLowerCase().split("/").includes("~ads~")) return true;
+  // Round-51: 8.3 short-name aliases of long credential filenames
+  // resolve to the real file on NTFS (AUTHOR~1 = authorized_keys,
+  // CREDEN~1.JSO = credentials.json, PASSWO~1.TXT, KUBECO~1 =
+  // kubeconfig, PRIVAT~1 = private_key...). Judge every segment:
+  // CREDEN~1/ is also the Credentials directory alias.
+  if (String(dp).toLowerCase().split("/").some((s) =>
+    /^(author|known_|creden|passwo|kubeco|mnemon|keysto|privat|secret|access|servic|micros|mozill|firefo|telegr|id_ed2|id_rsa|ntuser|usrcla|wallet|securi|softwa|compon|defaul)~\d(\..*)?$/.test(s))) return true;
   const toks = base.split(/[-_.\s]+/).filter(Boolean);
   const has = (t) => toks.includes(t);
   const srcExt = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|c|cpp|h|rb|php|cs|swift|kt|dart|sh|sql|vue|ipynb|tf|nix|lua|pl|r|jl|scala|clj|ex|erl|hs|ml|groovy|fs|vb|sol)$/.test(base);
@@ -6021,18 +6060,40 @@ function decodePath(v) {
   out = out.replace(/%APPDATA%/gi, "AppData/Roaming").replace(/%LOCALAPPDATA%/gi, "AppData/Local")
     .replace(/\$env:APPDATA\b/gi, "AppData/Roaming").replace(/\$env:LOCALAPPDATA\b/gi, "AppData/Local")
     .replace(/\$\{?XDG_CONFIG_HOME\}?/g, ".config").replace(/\$\{?KUBECONFIG\}?/g, ".kube/config")
-    .replace(/%USERPROFILE%/gi, "~").replace(/\$\{?HOME\}?/g, "~");
+    .replace(/%(USERPROFILE|HOMEPATH|HOME)%/gi, "~").replace(/\$env:(USERPROFILE|HOME)\b/gi, "~")
+    .replace(/\$\{?(USERPROFILE|HOME)\}?/g, "~");
   out = out.replace(/::\$DATA[\s.]*$/i, "").replace(/[?#].*$/, "")
     .replace(/\.(bak|old|orig|save|swp|tmp)$/i, "");
   // Lexical normalization: unify separators, collapse // and /./, resolve
   // /../, strip Win32 trailing dots/spaces per component, drop ADS suffix.
+  // Round-51: a non-$DATA alternate stream is NOT the named file
+  // (NTUSER.DAT:hidden, SAM:hidden, id_rsa.pub:hidden and
+  // .env.example:hidden all read as benign/placeholder and allowed):
+  // rewrite name:stream to name/~ads~ so sensitivity checks hold it
+  // and placeholder/docs exemptions cannot whitewash it. Scheme and
+  // host:port components of a URL are not ADS; a purely numeric
+  // stream on a dotless name ("10:00") is a time, not a stream.
+  // Matrix params strip per component too: docs/..;/.env traversed
+  // past the lexical resolver (servlet/IIS "..;" is "..").
   const unc = out.startsWith("\\\\");
+  const isUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(out);
   const parts = [];
-  for (const raw of out.split(/[/\\]+/)) {
-    let c = raw.replace(/::\$DATA$/i, "").replace(/[\s.]+$/, (m) => raw.startsWith(".") && !/[a-z0-9]/i.test(raw.slice(1)) ? m : "");
-    if (raw === "." ) continue;
-    if (raw === "..") { if (parts.length && parts.at(-1) !== "..") parts.pop(); else parts.push(".."); continue; }
-    if (c === "" ) continue;
+  let compIdx = 0;
+  for (const raw0 of out.split(/[/\\]+/)) {
+    const raw = /^\.\.?;/.test(raw0) ? raw0.replace(/;.*$/, "") : raw0; // only traversal matrix params; "guide;.env" keeps its tail for the .env check
+    let c = raw.replace(/::\$DATA$/i, "");
+    if (c.includes(":") && !/^[a-z]:$/i.test(c) && !(isUrl && compIdx <= 1)) {
+      const ci = c.indexOf(":");
+      const name = c.slice(0, ci), stream = c.slice(ci + 1).replace(/:\$[A-Z_]+$/i, "");
+      if (stream && !stream.includes(":") && !/^\$DATA$/i.test(stream)
+          && (name.includes(".") || /[a-z]/i.test(stream)))
+        c = name + "/~ads~";
+      else if (!stream || /^\$DATA$/i.test(stream)) c = name;
+    }
+    compIdx++;
+    c = c.replace(/[\s.]+$/, (m) => c.startsWith(".") && !/[a-z0-9]/i.test(c.slice(1)) ? m : "");
+    if (c === "." || c === "") continue;
+    if (c === "..") { if (parts.length && parts.at(-1) !== "..") parts.pop(); else parts.push(".."); continue; }
     parts.push(c);
   }
   out = (unc ? "//" : out.startsWith("/") || out.startsWith("\\") ? "/" : "") + parts.join("/");
@@ -7055,6 +7116,7 @@ function collectNested(action, opts = {}) {
   const benignPageEarly = (v) => /^https?:\/\/[^/?#]+\/(settings\/password|account\/security|checkout\/success)\/?(\?[^#]*)?(#.*)?$/i.test(String(v).trim());
   const exemptPath = (dp) => {
     let l = String(dp).toLowerCase();
+    if (l.split("/").includes("~ads~")) return false; // r51: ADS stream of a placeholder/docs file is not the placeholder
     // Parser-differential separators must not manufacture an exemption:
     // .env;.example, .env%00.example, .env:.example (ADS), id_rsa;.pub —
     // judge the part before the separator; if THAT is sensitive, no
