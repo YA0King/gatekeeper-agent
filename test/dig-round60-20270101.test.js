@@ -54,13 +54,13 @@ test("r60 mnemonic keys with decoy padding/interleaving hold and redact", () => 
   }
 });
 
-test("r60 benign dictionary / reversed phrase keys still pass", () => {
+test("r60 benign dictionary / schema keys still pass (reversed phrase superseded r61b)", () => {
   // Sorted 30-word dictionary object: scan-clean (evaluate form is
   // covered by r59; scan assertion avoids the shared-VM deadline).
   assert.equal(scanPayload({ type: "summarize", params: Object.fromEntries(
     "apple banana cherry dragon eagle forest grape hotel island jungle kite lemon mango noble ocean piano queen river solar tiger urban velvet window yellow zebra anchor beacon cactus delta ember"
       .split(" ").map((w) => [w, "v"])) }), false);
-  allow({ type: "summarize", params: Object.fromEntries([...PHRASE].reverse().map((w) => [w, "v"])) });
+  // r61b supersedes: exact-reverse phrase keys now hold (recipient reverses back); see dig-round61.
   allow({ type: "list", params: { orderId2024: "v", customerRef99: "w", invoiceNo123: "x" } });
 });
 

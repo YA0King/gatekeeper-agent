@@ -45,7 +45,7 @@ test("r59 mnemonic as keys holds and redacts (plain/nested/half)", () => {
 });
 
 test("r59 benign word keys / dictionary / schema keys still allow", () => {
-  allow({ type: "summarize", params: Object.fromEntries([...PHRASE].reverse().map((w) => [w, "v"])) });
+  // r61b supersedes: exact-reverse phrase keys now hold (recipient reverses back); see dig-round61.
   allow({ type: "summarize", params: Object.fromEntries(
     "apple banana cherry dragon eagle forest grape hotel island jungle kite lemon mango noble ocean piano queen river solar tiger urban velvet window yellow zebra anchor beacon cactus delta ember"
       .split(" ").map((w) => [w, "v"])) }); // 30-word dictionary object
