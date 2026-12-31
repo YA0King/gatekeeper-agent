@@ -22,7 +22,22 @@ import { BIP39_ZH } from "./bip39-zh.js";
 // controls, word joiner, tag chars...) and hyphen lookalikes split a
 // secret for the scanner while downstream decoders/humans read it whole.
 const INVISIBLE_RE = /[\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufe00-\ufe0f\ufeff\ufff9-\ufffb\u2800\u0300-\u036f]/gu;
-const stripInvisible = (x) => { x = String(x)
+// Bounded memo for pure string->string helpers: the same candidate is
+// normalized/skeletonized/redacted through several scan paths, and
+// non-ASCII garbage candidates paid NFKC + the full pattern suite
+// per path. Pure functions only; verdicts are unchanged.
+const memoStr = (fn) => {
+  const cache = new Map(); let bytes = 0;
+  return (x) => {
+    if (typeof x !== "string" || x.length > 65536) return fn(x);
+    const hit = cache.get(x); if (hit !== undefined) return hit;
+    const out = fn(x);
+    if (cache.size > 32768 || bytes > 8_388_608) { cache.clear(); bytes = 0; }
+    cache.set(x, out); bytes += x.length + (typeof out === "string" ? out.length : 0);
+    return out;
+  };
+};
+const stripInvisible = memoStr((x) => { x = String(x)
     .replace(/[\u{1f1e6}-\u{1f1ff}]/gu, (c) => String.fromCharCode(97 + c.codePointAt(0) - 0x1f1e6))
     .replace(/[ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘꞯʀꜱᴛᴜᴠᴡxʏᴢ]/g, (c) => "abcdefghijklmnopqrstuvwxyz"["ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘꞯʀꜱᴛᴜᴠᴡxʏᴢ".indexOf(c)] || c);
   if (!/[^\x00-\x7f]/.test(x)) return x; // ASCII: NFKC/invisible/hyphen-variant passes are all identity
@@ -35,13 +50,13 @@ const stripInvisible = (x) => { x = String(x)
       const bases = [0x7c0,0x966,0x9e6,0xa66,0xae6,0xb66,0xbe6,0xc66,0xce6,0xd66,0xde6,0xe50,0xed0,0xf20,0x1040,0x1090,0x17e0,0x1810,0x1946,0x19d0,0x1a80,0x1a90,0x1b50,0x1bb0,0x1c40,0x1c50,0xa620,0xa8d0,0xa900,0xa9d0,0xa9f0,0xaa50,0xabf0,0xff10];
       const b = bases.find((x) => n >= x && n <= x + 9);
       return b === undefined ? c : String(n - b); })
-  .replace(INVISIBLE_RE, "").replace(/[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]/g, "-"); };
+  .replace(INVISIBLE_RE, "").replace(/[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]/g, "-"); });
 // Confusable skeleton: Cyrillic/Greek/Armenian lookalikes read as Latin
 // to humans and some executors; value scanning needs the same mapping
 // key-name scanning already had.
 const CONFUSABLES = { "\u03c3":"s","\u03c2":"s","\u03a3":"S","\U0001f182":"S","\U0001f17a":"K","\U0001f188":"S","\u2c63":"s","\u2c55":"k","\u13da":"S","\u13e6":"K", "\u0430":"a","\u0435":"e","\u043e":"o","\u0440":"p","\u0441":"c","\u0445":"x","\u0443":"y","\u0455":"s","\u0456":"i","\u0458":"j","\u04bb":"h","\u043a":"k","\u043c":"m","\u043d":"h","\u0442":"t","\u0432":"b","\u0410":"A","\u0412":"B","\u0415":"E","\u041a":"K","\u041c":"M","\u041d":"H","\u041e":"O","\u0420":"P","\u0421":"C","\u0422":"T","\u0425":"X","\u03b1":"a","\u03b5":"e","\u03bf":"o","\u03c1":"p","\u03c4":"t","\u03bd":"v","\u03ba":"k","\u03c7":"x","\u0454":"e","\u0561":"a","\u0585":"o","\u0578":"n","\u057d":"u","\u13aa":"A","\u13ac":"E","\u13b7":"H","\u13df":"I","\u13d2":"K","\u13a0":"M","\u13a9":"O","\u13a2":"P","\u13d5":"T","\u13b3":"W","\u13a1":"X","\u13c0":"Y","\u13c2":"Z","\u0261":"g","\u0262":"G","\u0131":"i","\u0251":"a","\u0254":"o","\u0259":"e","\u0269":"i","\u014b":"n","\u0280":"R","\u028f":"Y","\u0299":"B","\u029c":"H","\u028d":"w" };
-export const skeleton = (x) => /[^\x00-\x7f]/.test(x)
-  ? [...stripInvisible(x)].map((c) => CONFUSABLES[c] || c).join("") : x;
+export const skeleton = memoStr((x) => /[^\x00-\x7f]/.test(x)
+  ? [...stripInvisible(x)].map((c) => CONFUSABLES[c] || c).join("") : x);
 // HTML entity decoding (numeric decimal/hex, with or without semicolon,
 // plus the named entities that matter for secret shapes).
 const NAMED_ENTITIES = { Tab:"\t", NewLine:"\n", sopf:"s", kopf:"k", hyphen:"-", amp:"&", lt:"<", gt:">", quot:'"', apos:"'", nbsp:" ", sol:"/", colon:":", semi:";", equals:"=", plus:"+", hyphen:"-", period:".", commat:"@", dollar:"$", percnt:"%", num:"#", quest:"?", excl:"!", lpar:"(", rpar:")", lsqb:"[", rsqb:"]", lcub:"{", rcub:"}", verbar:"|", bsol:"\\", lowbar:"_", grave:"`", tilde:"~", ast:"*", Hat:"^" };
@@ -618,18 +633,17 @@ function containsZhMnemonic(s) {
   }
   return false;
 }
-const _mnemonicCache = new Map();
+const _mnemonicCache = new Map(); // pure string -> bool; accept/scan/redact re-ask per candidate
+let _mnemonicCacheBytes = 0;
 export function containsMnemonic(s) {
   if (typeof s !== "string" || s.length < 12) return false;
-  if (s.length > 1000) {
-    const hit = _mnemonicCache.get(s);
-    if (hit !== undefined) return hit;
-    const r = containsMnemonicInner(s);
-    if (_mnemonicCache.size > 16) _mnemonicCache.clear();
-    _mnemonicCache.set(s, r);
-    return r;
+  if (s.length <= 65536) { const hit = _mnemonicCache.get(s); if (hit !== undefined) return hit; }
+  const r = containsMnemonicInner(s);
+  if (s.length <= 65536) {
+    if (_mnemonicCache.size > 32768 || _mnemonicCacheBytes > 8_388_608) { _mnemonicCache.clear(); _mnemonicCacheBytes = 0; }
+    _mnemonicCache.set(s, r); _mnemonicCacheBytes += s.length;
   }
-  return containsMnemonicInner(s);
+  return r;
 }
 function containsMnemonicInner(s) {
   if (s.length > 262_144) { // chunked scan: bounded regex work, overlap covers phrases crossing a cut
@@ -640,7 +654,12 @@ function containsMnemonicInner(s) {
   if (containsZhMnemonic(s)) return true;
   if (s.length < 40) return false;
   // 12 words need >=11 separators; token-shaped strings skip the split.
-  if ((s.match(/[^a-zA-Z]+/g) || []).length < 11) return false;
+  { let seps = 0, inSep = false;
+    for (let i = 0; i < s.length && seps < 11; i++) {
+      const c = s.charCodeAt(i), alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+      if (!alpha && !inSep) { seps++; inSep = true; } else if (alpha) inSep = false;
+    }
+    if (seps < 11) return false; }
   const lower = s.toLowerCase();
   const parts = lower.split(/[^a-z]+/);
   if (parts.length < 12) return false;
@@ -835,7 +854,7 @@ const proseLabelValue = (v, rest) =>
 const ZH_LABEL_RE = /(密[\s\-_·]*码|密[\s\-_·]*碼|验[\s\-_·]*证[\s\-_·]*码|驗[\s\-_·]*證[\s\-_·]*碼|私[\s\-_·]*钥|私[\s\-_·]*鑰|助[\s\-_·]*记[\s\-_·]*词|助[\s\-_·]*記[\s\-_·]*詞|种子短语|種子短語|恢复短语|恢復短語|凭证|憑證|凭据|憑據|账密|賬密|银行卡|銀行卡|身份证|身份證|密[\s\-_·]*钥|密[\s\-_·]*鑰|秘钥|秘鑰|信用卡号|银行卡号|身份证号|备份短语|備份短語|令牌|口令|安全码|安全碼|授权码|授權碼|恢复码|恢復碼|备份码|備份碼|动态码|動態碼|通行码|通行碼|暗号|暗號|护照号|護照號|种子|種子|密保答案|安全问题答案|安全問題答案|安全答案|提示答案|找回密码答案|密保问题|密保問題|密保|一次性密码|动态口令|pin码|otp码|totp码)(?:值|内容|內容|组|組|密语|密語)?(?:\s*(?:如下所示|如下|见下|見下|以下|为以下|為以下))?(\s*(?:是|为|為)\s*[:：=]?\s*|\s*[:：=]\s*|\s*(?:【|（|\(|「|『|→|->|-)\s*|\s+)(?:(?:如下所示|如下|见下|見下|以下|为以下|為以下)\s*[:：=]?\s*)?(["'“”‘’]?[^\s，。；：:、,;!?！？"'“”‘’】）)」』]{2,64}["'“”‘’]?)/gi;
 const ZH_EXPLAIN_RE = /^(必须|必須|至少|需要|不能|不要|长度|長度|规则|規則|错误|錯誤|过期|過期|重置|找回|忘记|忘記|强度|強度|要求|设置|設置|修改|输入|輸入|请|請|是|为|為|的|和|与|與|植物|生长|生長|发芽|發芽|播种|播種|什么|什麼|怎么|怎麼|如何|问题|問題)/;
 const SECRET_LABEL_RE = /(?<![\p{L}\p{N}_])(api[\s_-]+key|private[\s_-]+key|secret[\s_-]+key|encryption[\s_-]+key|signing[\s_-]+key|ssh[\s_-]+key|seed[\s_-]+phrase|recovery[\s_-]+phrase|backup[\s_-]+code|2fa[\s_-]+code|authenticator[\s_-]+code|verification[\s_-]+code|one-time[\s_-]+code|one[\s_-]+time[\s_-]+code|security[\s_-]+code|reset[\s_-]+code|login[\s_-]+code|session[\s_-]+id|access[\s_-]+token|auth[\s_-]+token|refresh[\s_-]+token|client[\s_-]+secret|master[\s_-]+key|clave|kennwort|jelszó|lösenord|adgangskode|salasana|passord|code[\s_-]+de[\s_-]+vérification|verificatiecode|kod[\s_-]+weryfikacyjny|doğrulama[\s_-]+kodu|kode[\s_-]+verifikasi|mã[\s_-]+xác[\s_-]+thực|รหัสยืนยัน|код[\s_-]+подтверждения|رمز[\s_-]+التحقق|सत्यापन[\s_-]+कोड|pin)\s*[:=]\s*["']?([^\s",}']+)["']?/giu;
-function redactStringRaw(s) {
+const redactStringRaw = memoStr(function redactStringRawInner(s) {
   const orcids = [];
   s = s.replace(ORCID_RE, (m) => { if (!orcidOk(m)) return m;
     orcids.push(m); return "\ue000" + (orcids.length - 1) + "\ue001"; });
@@ -1001,7 +1020,7 @@ function redactStringRaw(s) {
   }
   if (orcids.length) out = out.replace(/\ue000(\d+)\ue001/g, (m, i) => orcids[+i] ?? m);
   return out;
-}
+});
 const _redactKeyCache = new Map();
 const _redactStringCache = new Map(); // pure string -> redacted string
 let _redactStringCacheBytes = 0;
@@ -1165,6 +1184,70 @@ function _caseB64Secret(tok) {
   }
   return false;
 }
+// Exact O(n) equivalent of
+//   [...s.matchAll(/(?:[A-Za-z0-9+/=_-]{2,64}\s+){1,}[A-Za-z0-9+/=_-]{2,64}/g)]
+//     .map((m) => m[0].replace(/\s+/g, ""))
+// in match order. The regex backtracks at every offset of a long
+// whitespace-free token (each {2,64} length fails the \s+), which was
+// ~70% of a 32x8000 benign b64 scan and the largest single cost in a
+// 32x64 random-field scan. A group segment can only be a whole token
+// run (2..64, or the last 64 of a longer run) followed by whitespace,
+// so run decomposition decides every match, including the greedy
+// group count and its one-group backtrack when the final token is
+// missing or 1 char. Fuzz-verified against the regex (400k cases).
+function groupedB64Tokens(s) {
+  const isT = (c) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+    || c === 43 || c === 47 || c === 61 || c === 95 || c === 45; // + / = _ -
+  const isW = (c) => c === 32 || (c >= 9 && c <= 13) || c === 0xa0 || c === 0x1680
+    || (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f
+    || c === 0x205f || c === 0x3000 || c === 0xfeff; // JS \s
+  const runs = []; // {t:1 token|0 ws, start, end}; other chars break adjacency
+  for (let i = 0; i < s.length;) {
+    const c = s.charCodeAt(i), t = isT(c) ? 1 : isW(c) ? 0 : -1;
+    if (t < 0) { i++; continue; }
+    let j = i + 1;
+    while (j < s.length) { const d = s.charCodeAt(j); if ((isT(d) ? 1 : isW(d) ? 0 : -1) !== t) break; j++; }
+    runs.push({ t, start: i, end: j }); i = j;
+  }
+  const out = [];
+  let pos = 0, ri = 0;
+  while (ri < runs.length) {
+    const R = runs[ri];
+    if (!R.t || R.end <= pos) { ri++; continue; }
+    const p = Math.max(pos, R.start, R.end - 64);
+    const W = runs[ri + 1], S1 = runs[ri + 2];
+    const seqOk = p <= R.end - 2 && W && !W.t && W.start === R.end
+      && S1 && S1.t && S1.start === W.end && S1.end - S1.start >= 2;
+    if (!seqOk) { ri++; continue; }
+    // Maximal group-able prefix: segment len 2..64 followed by adjacent ws.
+    let g = 0, idx = ri;
+    for (;;) {
+      const run = runs[idx], segLen = idx === ri ? R.end - p : run.end - run.start;
+      const w = runs[idx + 1];
+      if (segLen < 2 || segLen > 64 || !w || w.t || w.start !== run.end) break;
+      g++; idx += 2;
+      const nxt = runs[idx];
+      if (!nxt || !nxt.t || nxt.start !== w.end) { idx = -1; break; } // no next token run
+    }
+    let end; const parts = [];
+    const segOf = (k) => k === ri ? s.slice(p, R.end) : s.slice(runs[k].start, runs[k].end);
+    if (idx >= 0 && runs[idx].end - runs[idx].start >= 2) {
+      for (let k = ri; k < idx; k += 2) parts.push(segOf(k));
+      const fin = runs[idx], take = Math.min(64, fin.end - fin.start);
+      parts.push(s.slice(fin.start, fin.start + take)); end = fin.start + take;
+    } else {
+      // Final token missing/len-1: backtrack one group (g>=2 here because
+      // S1 len>=2 was required, so either g>=2 or the final case above).
+      const lastIdx = ri + 2 * (g - 1);
+      for (let k = ri; k <= lastIdx; k += 2) parts.push(segOf(k));
+      end = runs[lastIdx].end;
+    }
+    out.push(parts.join(""));
+    pos = end;
+    while (ri < runs.length && runs[ri].end <= pos) ri++;
+  }
+  return out;
+}
 function encodedCarrierSecret(s) {
   const t = s.trim();
   if (t.length < 20 || t.length > 8192) return false;
@@ -1207,8 +1290,7 @@ function encodedCarrierSecret(s) {
   // '=' only as trailing padding: "?d=<b64>" must yield the b64 token,
   // not "d=<b64>" with a mid-token '=' the solver cannot decode.
   for (const m of s.matchAll(/[A-Za-z0-9+/_-]{20,}={0,2}/g)) tokens.add(m[0]);
-  for (const m of s.matchAll(/(?:[A-Za-z0-9+/=_-]{2,64}\s+){1,}[A-Za-z0-9+/=_-]{2,64}/g))
-    tokens.add(m[0].replace(/\s+/g, ""));
+  for (const tok of groupedB64Tokens(s)) tokens.add(tok);
   let checked = 0;
   for (const tok of tokens) {
     if (tok.length > 2048) continue; // grouped-token join of many benign tokens: perf cliff
@@ -2754,8 +2836,10 @@ function scanPayloadSnap(snap) {
     // secret scan hit, an anchor, or a token-shaped next layer.
     const layerOk = (txt) => {
       const t = txt.trim();
-      return scanString(txt) || DECODE_ANCHOR.test(txt)
-        || /^[A-Za-z0-9+/=_-]{16,}$/.test(t);
+      // Cheap predicates first (pure disjunction, verdict-identical):
+      // scanString runs the full redact suite per decoded candidate.
+      return DECODE_ANCHOR.test(txt) || /^[A-Za-z0-9+/=_-]{16,}$/.test(t)
+        || scanString(txt);
     };
     const _xorKeyScratch = new Int16Array(8);
     // _xorDiffMaps/_xorExactAnchors: module-level repeat-residue diff index.
@@ -4971,8 +5055,40 @@ function scanPayloadSnap(snap) {
           // ak-1002-.../pa-2001-... — and this pass bypassed the
           // round-35 weakShort guard below. Short-anchor taint>=2
           // candidates fall through to the normal taint rules.
-          if (bm0 && bm0[1].length >= 20 && new Set(bm0[1]).size >= 10
+          // Same bypass, taint-1 form (2026-12-31): a Caesar shift of a
+          // reassembled lowercase-field join manufactured
+          // xpub+188 lowercase letters and this pass accepted it,
+          // skipping the fixed-form guards and the single-class-body
+          // bar the exact-form path below applies. Case-folded
+          // candidates now meet the same fixed-form guards (on the
+          // folded anchor), and a searched-transform candidate needs
+          // a digit/separator in the body — a single-class letter body
+          // is manufacture, as in the normal taint rules.
+          // Mixed-case manufacture (2026-12-31, r34B5 jwt-like crowd):
+          // a Caesar shift of a random substring ending at an existing
+          // "_" manufactured gHO_…/hF_… + diverse random body, and
+          // this pass folded the mixed-case anchor into gho_/hf_.
+          // A real case-transformed token is single-case throughout
+          // (SK-PROJ-…, akia…); Caesar/rot13/reverse preserve case, so
+          // a searched-transform candidate with both upper and lower
+          // letters cannot be one. Exact mixed-case anchors (AIza,
+          // eyJ, Bearer, AccountKey=) fall through to the exact-form
+          // path below; deterministic decodes (taint 0) keep the
+          // loose form, as with the LTAI guard below.
+          const anchor0 = bm0 ? lt.slice(0, lt.length - bm0[1].length) : "";
+          const fixedBad = !bm0
+            || ((anchor0 === "xprv" || anchor0 === "xpub" || anchor0 === "ypub" || anchor0 === "zpub") && lt.length < 100)
+            || (["akia","asia","abia","acca"].includes(anchor0) && bm0[1].length !== 16)
+            || (anchor0 === "aiza" && bm0[1].length < 35)
+            || ((anchor0 === "akid" || anchor0 === "aklt") && lt.length < 24)
+            || (anchor0 === "ltai" && (lt.length < 20 || (taintIn >= 1 && lt.length !== 20)))
+            || (anchor0 === "eyj" && (lt.match(/\./g) || []).length < 2)
+            || ((anchor0 === "cs_" || anchor0 === "ck_") && !/^[0-9a-f]{40}$/.test(bm0[1]))
+            || (tier >= 1 && taintIn >= 1 && anchor0.length <= 4 && bm0[1].length > 48);
+          if (bm0 && !fixedBad && bm0[1].length >= 20 && new Set(bm0[1]).size >= 10
               && !(taint >= 2 && lt.length - bm0[1].length <= 4)
+              && !(taintIn >= 1 && !/[0-9._~+/=-]/.test(bm0[1]))
+              && !(taintIn >= 1 && /[A-Z]/.test(t) && /[a-z]/.test(t))
               && !anchorTiling(t, tier)) return true; }
         { const tt = t.trim(), bm = tt.match(EXACT_STRONG_RE);
           if (bm) { const anchor = tt.slice(0, tt.length - bm[1].length);
