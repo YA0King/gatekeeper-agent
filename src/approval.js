@@ -101,7 +101,7 @@ function approvalDigest(value) {
 // Identity normalization shared by self-approval and per-agent quota
 // (r49 case, r50 percent-encoding / DID-URL suffix / tag chars):
 // every spelling of the same DID must land in one bucket.
-function decodedIdentityId(x) {
+function decodedIdentityId(x, invisibleAsSep = false) {
   let s = String(x).trim();
   // Decode to a fixed point (r50 round-2 mutations: double-encoded
   // agent%2531, fullwidth ％31, encoded suffix agent1%23key1 all
@@ -109,7 +109,8 @@ function decodedIdentityId(x) {
   for (let i = 0; i < 4; i++) {
     const before = s;
     s = s.normalize("NFKC")
-      .replace(/[\u{E0000}-\u{E0FFF}\u200b-\u200f\u2060-\u206f\ufeff\u00ad\u034f\u061c]/gu, "");
+      .replace(/[\u{E0000}-\u{E0FFF}\u200b-\u200f\u2060-\u206f\ufeff\u00ad\u034f\u061c]/gu,
+        invisibleAsSep ? "-" : "");
     try { s = decodeURIComponent(s); }
     catch { s = s.replace(/%([0-9a-f]{2})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))); }
     if (s === before) break;
@@ -156,6 +157,16 @@ function identityAliases(x) {
   // (percent-decoding above already turns %20/%2B into space/plus).
   for (const seg of core.split(/[/\\@.:+|,~&<>()[\]{}'"`=!\s]+/))
     if (seg && !GENERIC_SEG.has(seg.toLowerCase())) add(seg);
+  // Round-62: invisible/format characters used as the separator
+  // ("agent1\u2060admin") were stripped by decoding, gluing the
+  // id to its suffix so no segment matched. Re-decode with
+  // invisibles as separators and segment that form too (deny-side
+  // only; the glued full form above still aliases "ag\u200bent1").
+  const sepCore = (() => {
+    const s2 = decodedIdentityId(x, true);
+    const d2 = /^did:[^:]+:(.+)$/i.exec(s2);
+    return d2 ? d2[1] : s2;
+  })();
   // Round-60: hyphen/underscore/star/caret/dollar/middle-dot/
   // em-dash/emoji separators still self-approved ("agent1-admin",
   // "admin_agent1", "agent1🔥admin"). Sub-segments split on any
@@ -167,7 +178,15 @@ function identityAliases(x) {
   // "x" as "x-admin"); short non-digit segments are aliases too.
   // Deny-side only: a distinct approver sharing a 1-2 char segment
   // ("hr" vs "hr-admin") is refused, never the reverse.
-  for (const seg of core.split(/[^a-zA-Z0-9]+/))
+  // Round-62: the sub-segment split was ASCII-only, so a homoglyph
+  // inside the id segment ("аgent1-admin", Cyrillic а) acted as a
+  // separator and the segment arrived as "gent1" — self-approval
+  // through the skeleton the full form already applied. Split on
+  // non-letter/non-number (Unicode-aware) so homoglyph letters
+  // stay in their segment and add() skeleton-normalizes them.
+  for (const seg of core.split(/[^\p{L}\p{N}]+/u))
+    if (seg && !/^\d+$/.test(seg) && !GENERIC_SEG.has(seg.toLowerCase())) add(seg);
+  for (const seg of sepCore.split(/[^\p{L}\p{N}]+/u))
     if (seg && !/^\d+$/.test(seg) && !GENERIC_SEG.has(seg.toLowerCase())) add(seg);
   return out;
 }

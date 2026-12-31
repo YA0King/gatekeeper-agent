@@ -735,6 +735,19 @@ function containsMnemonicInner(s) {
 // tried shortest-first so a hit exits early; sorted dictionary
 // windows still skip), key spellings are segment-normalized, and
 // padding past 1024 BIP39 keys remains a documented residual.
+// Round-62: that residual was reachable at 1076 decoys + phrase
+// (the 1088 cap also counted the structural "type" key) and with
+// variant-spelling padding past the 2048-word vocabulary, scan
+// clean and redact leaking every phrase key; at 1500 decoys scan
+// fired on a sensitive decoy key but redact still leaked the
+// phrase (exit-scan prune removed the sensitive key, then the
+// capped gate stayed shut). The cap is gone: window judging is
+// linear in key count (~15us/window; a crafted no-hit 8800-key
+// stream judges in ~0.6s), sorted dictionary windows still skip,
+// the walk node cap and the scan deadline (checked inside the
+// window loops, fail-closed) bound adversarial streams, and past
+// the walk cap the scan node marker / redact budget marker blank
+// instead of leaking.
 // A phrase key nested past the redact depth cut also leaked its
 // first words: the exit scan saw only the surviving prefix,
 // which alone is not phrase-shaped (see redact exit guard).
@@ -806,7 +819,7 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
       if (kws.length) {
         for (const { w, abbr } of kws) {
           emitKey(w);
-          if (filler && globalKeys.length < 1088) globalKeys.push({ w, abbr });
+          if (filler) globalKeys.push({ w, abbr }); // r62: uncapped (walk node cap bounds)
         }
       }
       else if (MNEMONIC_STRUCT.has(lk)) { /* structural key: skip, no break */ }
@@ -822,7 +835,7 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
     if (words.some((w) => ZH_CHAR.test(w) !== zh)) return false;
     return mnemonicChecksumOk(words, zh ? BIP39_ZH_INDEX : BIP39_INDEX);
   };
-  const uniq = [...new Map(segments.filter((s) => s.length >= 3 && s.length <= 1088)
+  const uniq = [...new Map(segments.filter((s) => s.length >= 3)
     .map((s) => [s.join(" "), s])).values()];
   // Alphabetical vocabulary windows are dictionaries, not phrases:
   // a random 12-word window has ~5.5 descents, a sorted list <=2.
@@ -837,8 +850,10 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
     // window checksum-validates 16x more often than a 24-word one,
     // so padded/dictionary segments exit early instead of paying
     // ~1000 24-word SHA-256s before the first 12-word trial.
+    let tried = 0;
     for (const n of [12, 15, 18, 21, 24])
       for (let i = 0; i + n <= words.length; i++) {
+        if ((++tried & 2047) === 0) _scanBudgetCheck(); // r62: uncapped stream, deadline fail-closed
         const win = words.slice(i, i + n);
         if (skipSorted && sortedish(win)) continue;
         if (judge(win)) return win;
@@ -865,10 +880,12 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
   // Junk-key interleaving breaks every segment into singletons, but
   // the filler-valued BIP39 keys in DFS order still spell the
   // phrase. Abbreviated keys need the same >=half rule as text.
-  if (globalKeys.length >= 12 && globalKeys.length <= 1088) {
+  if (globalKeys.length >= 12) {
     const words = globalKeys.map((g) => g.w);
+    let tried = 0;
     for (const n of [12, 15, 18, 21, 24])
       for (let i = 0; i + n <= words.length; i++) {
+        if ((++tried & 2047) === 0) _scanBudgetCheck();
         const win = words.slice(i, i + n);
         const abbrCount = globalKeys.slice(i, i + n).filter((g) => g.abbr).length;
         if (abbrCount > 0 && abbrCount < Math.ceil(n / 2)) continue;
@@ -975,7 +992,15 @@ function labelledHexSplit(strings) {
 // in card shapes (uniform 2-digit groups totalling 14/16, 12+4
 // pair) — a free window over every small number false-positived
 // on char-code tables and periodic digit arrays (r30/r32/r35
-// regressions), so 1-digit digit arrays stay residual.
+// regressions), so 1-digit digit arrays stayed residual.
+// Round-62: the exact card shape is judged — an array (or
+// index-keyed object {"0":4,"1":2,...}) of exactly 13-19 single
+// digits with card BIN + Luhn evaluated allow and redact leaked
+// every digit (the string form already held; a "card"-labelled
+// digit array held on the label but redact still leaked).
+// Length is exact, so binary/ratings arrays of other lengths,
+// Luhn failures and non-BIN prefixes stay allowed; a card window
+// inside a longer digit array stays residual (free-window FP).
 function numericCardSplit(root) {
   const groups = []; // {s, legacy}
   const keyGroups = []; // digit-group keys only (see permutation judge below)
@@ -1064,6 +1089,36 @@ function numericCardSplit(root) {
         if (/^[23456]/.test(joined) && luhnOk(joined)) return true;
       }
     }
+  }
+  // Round-62 exact 1-digit card shape (see header): array or
+  // index-keyed object of exactly 13-19 single digits, BIN+Luhn.
+  {
+    const digitOf = (x) => typeof x === "number" && Number.isInteger(x) && Math.abs(x) <= 9
+      ? String(Math.abs(x))
+      : typeof x === "bigint" && x >= -9n && x <= 9n ? String(x < 0n ? -x : x)
+      : typeof x === "string" && /^[0-9]$/.test(x.trim()) ? x.trim() : null;
+    const judgeDigits = (ds) => ds.length >= 13 && ds.length <= 19
+      && ds.every((d) => d !== null)
+      && /^[23456]/.test(ds.join("")) && luhnOk(ds.join(""));
+    const seen2 = new WeakSet();
+    let nodes = 0, hit = false;
+    const walk = (v, d) => {
+      if (hit || d > 40 || ++nodes > 16384) return;
+      if (!v || typeof v !== "object" || v instanceof Date || seen2.has(v)) return;
+      seen2.add(v);
+      if (Array.isArray(v)) {
+        if (v.length >= 13 && v.length <= 19 && judgeDigits(v.map(digitOf))) { hit = true; return; }
+        for (const x of v) walk(x, d + 1);
+        return;
+      }
+      const keys = Object.keys(v);
+      if (keys.length >= 13 && keys.length <= 19
+          && keys.every((k, i) => k === String(i))
+          && judgeDigits(keys.map((k) => digitOf(v[k])))) { hit = true; return; }
+      for (const k of keys) walk(v[k], d + 1);
+    };
+    try { walk(root, 0); } catch { return false; }
+    if (hit) return true;
   }
   return false;
 }
@@ -2908,14 +2963,15 @@ function scanPayloadSnap(snap) {
       let bipKeys = 0;
       for (const k of allKeys) bipKeys += mnemonicKeyWords(k).length;
       // Round-60/61: decoy padding past 24 keys is judged too
-      // (sorted dictionary windows skipped inside), up to ~1024
-      // BIP39 key-words (1088 cap leaves slack for structural
-      // keys like "type", itself a BIP39 word); past that stays
-      // residual.
+      // (sorted dictionary windows skipped inside). Round-62:
+      // the ~1024-key judged cap is removed (see
+      // mnemonicKeyPhrase) — padding past it, including variant
+      // spellings past the 2048-word vocabulary, scanned clean
+      // and redact leaked the phrase keys.
       // r61b: phrase as a value ARRAY in reverse order evaluated
       // allow (forward held via joined-string scan; the key gate
       // never opened). >=12 single-word BIP39 values open it too.
-      if (bipKeys <= 1088 && (bipKeys >= 6 || (bipVals >= 12 && bipVals <= 1088))
+      if ((bipKeys >= 6 || bipVals >= 12)
           && mnemonicKeyPhrase(snap, bipKeys > 24 || bipVals > 24)) return true;
     }
     // Round-59/60 labelled/part-marked hex split: see
