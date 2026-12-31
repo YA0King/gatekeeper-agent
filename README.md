@@ -1,10 +1,10 @@
 # Gatekeeper — a permission gate & audit log for AI agents
 
 <!-- Badges: enable after CI setup
-[![tests](https://img.shields.io/badge/tests-636%20passing-brightgreen)](#run-it)
+[![tests](https://img.shields.io/badge/tests-641%20passing-brightgreen)](#run-it)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 -->
-![tests: 636 passing](https://img.shields.io/badge/tests-636%20passing-brightgreen)
+![tests: 641 passing](https://img.shields.io/badge/tests-641%20passing-brightgreen)
 ![license: MIT](https://img.shields.io/badge/license-MIT-blue)
 ![node: >=18](https://img.shields.io/badge/node-%3E%3D18-brightgreen)
 
@@ -213,7 +213,7 @@ the real gate is the Node library/CLI above).
   websocket Upgrade) and request-body synonyms are held like writes.
 - **Mnemonic detection** — checksum-valid BIP39 seed phrases (12–24 words,
   English and Chinese-simplified wordlists) are held and redacted wherever
-  they appear, including split across payload fields; context-labelled
+  they appear, including split across payload fields or spelled as object keys; context-labelled
   phrases ("seed phrase: …", "助记词：…") are caught even with a typo.
   Chinese phrases are detected spaced (的 的 …) or as an exact-length
   continuous run; ordinary Chinese/English prose and bad-checksum runs
@@ -228,7 +228,7 @@ the real gate is the Node library/CLI above).
 
 ```bash
 npm install
-npm test                 # 636 tests: fail-closed, red-team bypass constructions, redaction corpus, chain/HMAC/anchor attacks,
+npm test                 # 641 tests: fail-closed, red-team bypass constructions, redaction corpus, chain/HMAC/anchor attacks,
                          # approval binding + two-phase + clock skew, policy merge + shadow mode,
                          # BIP39 mnemonic detection, velocity caps, CLI stdin/JSON/exit codes,
                          # seeded property tests (2,000 random actions) and chaos inputs

@@ -1,5 +1,11 @@
 # Changelog
 
+## Round 59 (2026-12-31, self-audit)
+- Mnemonic-as-keys: a checksum-valid phrase spelled as object keys (plain, one key per nested object, or half keys + half text field) evaluated allow and redact leaked every word in order. Key word-segments are now checksum-judged (12-24 words, or 2-3 segments totalling a phrase length in any order); >24 BIP39 keys is a dictionary object and is not judged (phrase+decoy padding past 24 remains residual).
+- Self-approval alias: plus-addressing (agent1+owner@example.com), display-name forms (Human <agent1@example.com>, "agent1" <human@example.com>), "agent1 (admin)" and | , ~ & delimiters self-approved; distinct approvers still approve.
+- Labelled hex split: "private key part 1: <32hex>" + "part 2: <32hex>" (and seed-phrase / Chinese-labelled forms) evaluated allow and redact leaked the unlabelled tail shard; both shards now hold and scrub. Bare 32+32 hex (two MD5-shaped halves / hashes) and label prose with a checksum stay allowed — pure-hex split without a label remains residual, as does numeric card split (4x4242; numeric shards are counts).
+- Tests 636 -> 641 (test/dig-round59-20261231.test.js, 5 tests). Full serial regression: 641/641 across 71 files pass (this is a regression result, not a claim of no vulnerabilities).
+
 ## Rounds 50-58 (2026-12-30/31, self-audit)
 - Verdict enum survives redact residue (decision/codes never blanked); NaN/Infinity amount strings are unknown spend, not $0.
 - Bare host with path/query/fragment/userinfo is not truncated to approval; huge dotted host is not quadratic and does not burn the scan budget on benign shape; budget-truncated scan results do not poison module caches.
