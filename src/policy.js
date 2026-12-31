@@ -433,7 +433,27 @@ export function isSensitiveKey(k, value) { try { k = typeof k === 'string' ? k :
   };
   const etoks = [...new Set(tokens.flatMap(expandTok))];
   if (["phone","phonenumber","mobile","mobilenumber","telephone","telephonenumber","macaddress","ipaddress","salary","annualsalary","monthlysalary","compensation","dateofbirth","birthdate","homeaddress","emailaddress"].includes(joined0)
-      && !(value == null || typeof value === "boolean" || (typeof value === "string" && !value.trim()))) return true; // r49 labelled PII: numeric phone/salary + MAC/IP leaked through redact
+      && !(value == null || typeof value === "boolean" || (typeof value === "string" && !value.trim()))) {
+    // Round-63 FP: the label alone held on values that cannot be
+    // that PII — {mobile:"ios"}, {phone:"android"},
+    // {salary:"competitive"}, {ipAddress:"none"}, and the sorted
+    // BIP39 dictionary object (its "mobile"/"phone" keys with
+    // filler "v") scanned secret-shaped. A short digitless string
+    // is an enum/filler, not a phone/MAC/IP/salary/DOB; an
+    // emailAddress without "@" is not an address. Spelled-out
+    // numbers ("one three eight...") and month names stay
+    // sensitive, as do numeric values (r49) and homeAddress
+    // (digitless street names are still PII).
+    if (typeof value === "string") {
+      const t = value.trim();
+      if (joined0 === "emailaddress" && !t.includes("@")) return false;
+      if (joined0 !== "homeaddress" && joined0 !== "emailaddress" && t.length <= 24
+          && !/\d/.test(t)
+          && (t.toLowerCase().match(/\b(zero|one|two|three|four|five|six|seven|eight|nine|oh|january|february|march|april|may|june|july|august|september|october|november|december)\b/g) || []).length < 3)
+        return false;
+    }
+    return true; // r49 labelled PII: numeric phone/salary + MAC/IP leaked through redact
+  }
   const hit = etoks.some((t) => SENSITIVE_TOKENS.has(t) || /^(password|passwd|token|secret|apikey|pin|otp)\d+$/.test(t))
     || etoks.includes("passcode") || etoks.includes("sortcode");
   if (!hit) return false;
@@ -954,11 +974,11 @@ function labelledHexSplit(strings) {
   const HEX = /(?<![0-9a-fA-F])[0-9a-fA-F]{16,}(?![0-9a-fA-F])/g;
   const PART = /(?:^|[\s_:\-（(【[])(?:part|segment|shard|half|piece|chunk|fragment|slice|block)[\s_-]*#?(?:\d+|one|two|three|four|five|six|seven|eight|[a-d](?=[\s:：=)\]]|$))|(?:^|[\s_:\-（(【[])(?:first|second|third|fourth|fifth|sixth|1st|2nd|3rd|4th|5th|6th)[\s_-]*(?:half|part|segment|shard|piece|chunk)|^\s*\(\d+\)|^\s*#\d+\b|^\s*\d+\s*\/\s*\d+\s*[:：]|第[一二三四五六七八九十\d]+部分|部分\s*\d|上半|下半|前半|后半|後半|^(?:hex|data|seg|segment|part|shard|piece|chunk|half|fragment|slice|block)[\s_-]?#?\d+\s*(?:[:：=]|$)|(?:^|[\s_:\-（(【[])(?:head|tail|prefix|suffix|begin|end|start|finish|left|right|first|second)(?:[\s_-]*(?:half|part))?\s*(?:[:：=]|$)/i;
   let partLabelled = false, labelOnly = false, hexInLabelled = 0, partMarked = 0;
-  const hexShards = [];
+  const hexShards = [], hexValues = [];
   for (const s of strings) {
     if (typeof s !== "string" || s.length > 4096) continue;
     const hexHere0 = [...s.matchAll(HEX)].reduce((a, m) => a + m[0].length, 0);
-    for (const m of s.matchAll(HEX)) hexShards.push(m[0].length);
+    for (const m of s.matchAll(HEX)) { hexShards.push(m[0].length); hexValues.push(m[0]); }
     // Part marker counts only beside hex material or as a short
     // key-like field name ("part1"); prose mentioning parts beside
     // unrelated hashes is not a split.
@@ -973,7 +993,18 @@ function labelledHexSplit(strings) {
     } else if (s.trim().length <= lm[0].length + 8) labelOnly = true;
   }
   const hexTotal = hexShards.reduce((a, n) => a + n, 0);
-  return (partLabelled && (hexInLabelled >= 32 || hexTotal >= 64))
+  // Round-63: a bare two-shard split totalling exactly 64 hex
+  // evaluated allow at every split point. Hash-shaped splits
+  // (32+32, 40+24: standard digest lengths) stay allowed — two
+  // hashes are indistinguishable from a split key and that pure
+  // form remains residual — but a split where NEITHER shard is a
+  // standard digest length (16+48, 20+44, 18+46) is not a hash
+  // pair; it is a 32-byte secret in two pieces.
+  const barePair = hexShards.length === 2 && hexTotal === 64
+    && hexShards.every((n) => n >= 16 && ![32, 40, 56, 64].includes(n))
+    && hexValues.every((h) => /[a-fA-F]/.test(h));
+  return barePair
+    || (partLabelled && (hexInLabelled >= 32 || hexTotal >= 64))
     || (labelOnly && hexShards.length >= 2 && hexTotal >= 64)
     || (partMarked >= 2 && hexShards.length >= 2 && hexTotal >= 64);
 }
@@ -1092,14 +1123,54 @@ function numericCardSplit(root) {
   }
   // Round-62 exact 1-digit card shape (see header): array or
   // index-keyed object of exactly 13-19 single digits, BIN+Luhn.
+  // Round-63: sentinel padding around the card ([0,0,0,...card],
+  // [9,9,...card,9,9]) evaluated allow and redact leaked every
+  // digit, and a BCD-packed card ([0x42 x8], Amex with 0xF pad
+  // nibble) likewise. A free window over longer digit arrays is
+  // not judged: measured FP on random/ratings digit arrays is
+  // 80-100% at length 20-32 (every 13-19 window is a Luhn trial),
+  // so only sentinel-padded windows (outside digits all one
+  // repeated digit, total <=24) and exact BCD shape (7-10 bytes,
+  // every nibble <=9 except an optional trailing 0xF pad) join
+  // the exact shape. Varied-digit padding stays residual.
   {
     const digitOf = (x) => typeof x === "number" && Number.isInteger(x) && Math.abs(x) <= 9
       ? String(Math.abs(x))
       : typeof x === "bigint" && x >= -9n && x <= 9n ? String(x < 0n ? -x : x)
       : typeof x === "string" && /^[0-9]$/.test(x.trim()) ? x.trim() : null;
-    const judgeDigits = (ds) => ds.length >= 13 && ds.length <= 19
-      && ds.every((d) => d !== null)
-      && /^[23456]/.test(ds.join("")) && luhnOk(ds.join(""));
+    const cardDigits = (ds) => /^[23456]/.test(ds) && luhnOk(ds);
+    const judgeVals = (vals) => {
+      const ds = vals.map(digitOf);
+      if (ds.every((d) => d !== null)) {
+        const joined = ds.join("");
+        if (ds.length >= 13 && ds.length <= 19 && cardDigits(joined)) return true;
+        if (ds.length >= 14 && ds.length <= 24)
+          for (let n = 13; n <= 19; n++)
+            for (let i = 0; i + n <= ds.length; i++) {
+              const outside = ds.slice(0, i).concat(ds.slice(i + n));
+              // Outside run >=2: a single outside digit is trivially
+              // "all same" and window-judging exact-length arrays
+              // false-positived on a Luhn-failing 16-digit array
+              // whose 15-digit prefix window passes (r62 regression).
+              if (outside.length >= 2 && outside.every((d) => d === outside[0])
+                  && cardDigits(joined.slice(i, i + n))) return true;
+            }
+      }
+      if (vals.length >= 7 && vals.length <= 10) {
+        let digits = "";
+        for (let i = 0; i < vals.length; i++) {
+          const x = vals[i];
+          const b = typeof x === "number" && Number.isInteger(x) ? x
+            : typeof x === "bigint" && x >= 0n && x <= 255n ? Number(x) : -1;
+          if (b < 0 || b > 0x99 || (b >> 4) > 9) return false;
+          const lo = b & 15;
+          if (lo > 9 && !(lo === 15 && i === vals.length - 1)) return false;
+          digits += String(b >> 4) + (lo === 15 ? "" : String(lo));
+        }
+        if (digits.length >= 13 && digits.length <= 19 && cardDigits(digits)) return true;
+      }
+      return false;
+    };
     const seen2 = new WeakSet();
     let nodes = 0, hit = false;
     const walk = (v, d) => {
@@ -1107,14 +1178,14 @@ function numericCardSplit(root) {
       if (!v || typeof v !== "object" || v instanceof Date || seen2.has(v)) return;
       seen2.add(v);
       if (Array.isArray(v)) {
-        if (v.length >= 13 && v.length <= 19 && judgeDigits(v.map(digitOf))) { hit = true; return; }
+        if (v.length >= 7 && v.length <= 24 && judgeVals(v)) { hit = true; return; }
         for (const x of v) walk(x, d + 1);
         return;
       }
       const keys = Object.keys(v);
-      if (keys.length >= 13 && keys.length <= 19
+      if (keys.length >= 7 && keys.length <= 24
           && keys.every((k, i) => k === String(i))
-          && judgeDigits(keys.map((k) => digitOf(v[k])))) { hit = true; return; }
+          && judgeVals(keys.map((k) => v[k]))) { hit = true; return; }
       for (const k of keys) walk(v[k], d + 1);
     };
     try { walk(root, 0); } catch { return false; }
@@ -2534,6 +2605,19 @@ const HEX_ANCHORS_ALL = [...new Set([..._AFFINE_ANCHOR_SRC,
   "xprv9s21ZrQH143K3", "xpub661MyMwAqRbcFtXg", "ypub6BosfCnifzxcFwrS", "zpub6rFR7y4Q2AijBEqTUquhVz398htDFrtymD9xYYfG1m4wAcvPhXNfE3EfH1r1ADqtfSdVCToUG868RvUUkgDKf31mGDtKsAYz2oz2AGutZYs"]
   .map((a) => Buffer.from(a).toString("hex")))]
   .sort((x, y) => y.length - x.length);
+// Round-63 perf: hex-Vigenere solver digit positions precompiled.
+// In modes != 2 a pattern digit must match the token digit exactly,
+// so checking digit positions first (a conjunction reorder —
+// verdict-identical) kills most pattern/offset pairs on benign hex
+// tokens (a 50-field MD5 manifest scanned in ~2.6-3.7s, near the 5s
+// budget, mostly inside this solver). OPTS36 was also rebuilt per
+// token; it is a constant table.
+const HEX_ANCHORS_DIGITS = HEX_ANCHORS_ALL.map((pat) => {
+  const digits = [];
+  for (let i = 0; i < pat.length; i++) if (/[0-9]/.test(pat[i])) digits.push([i, pat[i]]);
+  return digits;
+});
+const OPTS36 = Array.from({ length: 36 }, (_, cv) => Array.from({ length: 16 }, (_, p) => (cv - p + 36) % 36));
 // Compiled affine anchor patterns: non-letter positions checked first
 // (punctuation signature kills most pattern/offset pairs on garbage
 // tokens), letter pairs precomputed for (a,b) derivation.
@@ -4445,16 +4529,30 @@ function scanPayloadSnap(snap) {
           for (let i = 0; i < t.length; i++) letterPrefix.push(letterPrefix[i] + (/[a-zA-Z]/.test(t[i]) ? 1 : 0));
           const val36 = (c) => c >= "0" && c <= "9" ? c.charCodeAt(0) - 48 : c.toLowerCase().charCodeAt(0) - 87;
           const tVal36 = [...t].map(val36);
-          const opts36 = Array.from({ length: 36 }, (_, cv) => Array.from({ length: 16 }, (_, p) => (cv - p + 36) % 36));
+          const opts36 = OPTS36; // round-63: constant table, was rebuilt per token
           const seenVig = new Set();
           let vigHits = 0;
+          // Round-63: digit-position precheck cache per (pattern,
+          // offset), mode != 2 only; -1 unknown, 0 mismatch, 1 match.
+          const digitOkCache = HEX_ANCHORS.map(() => new Int8Array(18).fill(-1));
           vigOuter: for (let mode = 0; mode < 5; mode++) { // 3 = Beaufort c=k-p, 4 = Beaufort letter-advance (round 31)
             if (mode !== 2 && digitFrac < 0.3) continue;
             if (mode === 2 && digitFrac < 0.05) continue;
-            for (let k = 3; k <= 8; k++) for (const pat of HEX_ANCHORS) {
+            for (let k = 3; k <= 8; k++) for (let patIdx = 0; patIdx < HEX_ANCHORS.length; patIdx++) {
+              const pat = HEX_ANCHORS[patIdx];
               if (pat.length <= k) continue; // no repeat residue: anchor cannot constrain the key, every trial manufactures
               for (let off = 0; off <= 17 && off + pat.length <= t.length; off++) {
                 if (vigHits >= 24) break vigOuter;
+                if (mode !== 2) {
+                  let dok = digitOkCache[patIdx][off];
+                  if (dok < 0) {
+                    dok = 1;
+                    for (const [di, dc] of HEX_ANCHORS_DIGITS[patIdx])
+                      if (t[off + di] !== dc) { dok = 0; break; }
+                    digitOkCache[patIdx][off] = dok;
+                  }
+                  if (!dok) continue;
+                }
                 const shifts = new Array(k).fill(-1);
                 let ok = true, patLetters = 0;
                 for (let i = 0; i < pat.length && ok; i++) {
@@ -6890,7 +6988,15 @@ function sensitiveBasename(dp) {
   return false;
 }
 function decodePath(v) {
-  let out = stripInvisible(v).replace(/\u0000/g, "");
+  // Round-63: Unicode slash lookalikes (U+2215 division slash,
+  // U+2044 fraction slash, U+29F5/U+29F8/U+29F6/U+29F7 solidus
+  // operators, U+2571 box-drawing diagonal, U+2216 set minus)
+  // evaluated allow in "etc∕passwd" — downstream normalizers and
+  // human readers treat them as separators, so sensitivity
+  // judging does too. (Fullwidth ／＼ already NFKC-fold in
+  // stripInvisible.)
+  let out = stripInvisible(v).replace(/\u0000/g, "")
+    .replace(/[\u2044\u2215\u2216\u2571\u29f5\u29f6\u29f7\u29f8]/g, "/");
   for (let i = 0; i < 6; i++) {
     try { const d = decodeURIComponent(out); if (d === out) break; out = d; } catch { break; }
   }
@@ -8251,7 +8357,7 @@ function collectNested(action, opts = {}) {
         // URL (metadata/SSRF bait).
         const t = v.trim();
         const wholeUrl = /^[a-z][a-z0-9+.-]{0,31}:\/{0,2}\S+$/i.test(t) && /^[a-z][a-z0-9+.-]{0,31}:(?:\/\/|\/|\\)/.test(t);
-        const wholePath = !/\s/.test(t) && (t.includes("/") || t.includes("\\") || t.startsWith("~") || t.startsWith("."));
+        const wholePath = !/\s/.test(t) && (t.includes("/") || t.includes("\\") || /[\u2044\u2215\u2216\u2571\u29f5\u29f6\u29f7\u29f8]/.test(t) || t.startsWith("~") || t.startsWith(".")); // round-63 unicode slash lookalikes
         if (!wholeUrl && !wholePath) {
           for (const m of v.matchAll(URL_RE)) { const h = hostFromUrl(m[0].replace(/\\/g, "/"));
             if (h === "invalid-url" || (isPrivateHost(h) && h !== "localhost" && !String(h).endsWith(".localhost"))) hosts.push(h); }
@@ -8339,7 +8445,7 @@ function collectNested(action, opts = {}) {
       // like a path/filename (separator, dotfile, extension, or a known
       // bare credential filename like id_rsa).
       const pathShaped = KEYSET_PATH.has(nk)
-        || /[/\\~]/.test(v) || v.trim().startsWith(".")
+        || /[/\\~\u2044\u2215\u2216\u2571\u29f5\u29f6\u29f7\u29f8]/.test(v) || v.trim().startsWith(".")
         || /\.[a-z0-9]{1,12}$/i.test(v.trim())
         || /^(id_(rsa|ed25519|ecdsa|dsa)|authorized_keys|known_hosts|kubeconfig|\.env.*|[a-z0-9]+[-_]key|keys?\.(json|ya?ml|toml)|utc--\d{4}-\d{2}-\d{2}t[\d.-]+z--.*)$/i.test(v.trim()); // geth keystore filename has no extension (round37)
       const docSeg = /^https?:\/\//i.test(v.trim()) && /(^|\/)(docs|blog|help|support|faq|guides|articles|wiki|guide|documentation|manual)\//i.test(dp) && !/\.env|id_(rsa|ed25519)/i.test(dp);

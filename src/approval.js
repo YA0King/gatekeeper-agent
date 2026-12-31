@@ -120,7 +120,16 @@ function decodedIdentityId(x, invisibleAsSep = false) {
   return s;
 }
 function normIdentityId(x) {
-  return skeleton(decodedIdentityId(x).normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFKC")).toLowerCase().replace(/[^a-z0-9]/g, "");
+  // Round-63: leet spellings self-approved ("agent1" as "4gent1"
+  // / "ag3nt1" / "agentl" / "agentI", "bob" as "b0b"). Fold the
+  // visual digit/letter confusables deny-side (self-approval and
+  // quota bucket only; consume binding still compares the exact
+  // stored DID): 4->a, 3->e, 1/i->l, 0->o, 5->s, 7->t, 8->b,
+  // 6/9->g, 2->z. Distinct ids that differ only by a folded
+  // character cannot approve each other — refusal, never the
+  // reverse.
+  return skeleton(decodedIdentityId(x).normalize("NFD").replace(/[\u0300-\u036f]/g, "").normalize("NFKC")).toLowerCase().replace(/[^a-z0-9]/g, "")
+    .replace(/[4310578692i]/g, (c) => ({ 4: "a", 3: "e", 1: "l", i: "l", 0: "o", 5: "s", 7: "t", 8: "b", 6: "g", 9: "g", 2: "z" }[c] || c));
 }
 // Round-52: agent registered bare ("agent1") self-approved as
 // "did:x:agent1#k" — the DID method-specific id IS the bare id in
