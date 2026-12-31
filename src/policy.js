@@ -4099,7 +4099,16 @@ function scanPayloadSnap(snap) {
           const clean = seg.replace(/^[^A-Za-z0-9+/=_-]+|[^A-Za-z0-9+/=_-]+$/g, "");
           if (clean.length >= 24 && /^[A-Za-z0-9+/=_-]+$/.test(clean) && /\d/.test(clean) && clean !== str.trim()) {
             segCount++;
-            for (const c of transformsInner(clean, depth + 1)) push(c, 1);
+            // Preserve the inner derivation taint: re-pushing every
+            // segment candidate at taint 1 laundered solved-parameter
+            // (affine/Vigenere, taint 2) manufactures into Caesar-grade
+            // evidence — a reassembled benign id join ending in a
+            // prose field ("item-1001-ab" + "order-2002-cd" +
+            // "weekly report") affine-decoded to a short-anchor
+            // sk- candidate that bypassed the taint>=2 weakShort
+            // guard and blanked the whole object in redact (r45 C5).
+            const segCands = transformsInner(clean, depth + 1);
+            for (const c of segCands) push(c, Math.max(1, segCands.taint?.get(c) ?? 0));
           }
         }
       }
