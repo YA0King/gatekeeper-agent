@@ -147,7 +147,14 @@ function identityAliases(x) {
     "profiles","member","members","group","groups","tenant","tenants",
     "workspace","workspaces","example","com","net","io","co"]);
   const core = did ? did[1] : s;
-  for (const seg of core.split(/[/\\@.:]+/))
+  // Round-59: plus-addressing and display-name/delimiter forms were
+  // still self-approval aliases — "agent1+owner@example.com" (same
+  // mailbox as agent1@), "Human <agent1@example.com>", "\"agent1\"
+  // <human@example.com>", "agent1 (admin)", "agent1|admin" /
+  // ",admin" / "~admin" / "&role=admin" all approved. Every
+  // non-identity delimiter separates alias segments on the deny side
+  // (percent-decoding above already turns %20/%2B into space/plus).
+  for (const seg of core.split(/[/\\@.:+|,~&<>()[\]{}'"`=!\s]+/))
     if (seg && !GENERIC_SEG.has(seg.toLowerCase())) add(seg);
   return out;
 }
