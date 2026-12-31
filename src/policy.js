@@ -1774,6 +1774,59 @@ function redactWithinBudget(value, depth, seen) {
             ? "[REDACTED]" : scrubKeyTail(x, d + 1)]));
       };
       out = scrubKeyTail(out);
+      // Round-58: key head shard redacted but the tail sat in a
+      // SIBLING field ({text: tail, params: {"[REDACTED]": "v"}})
+      // and leaked verbatim — the exit scan sees only the tail,
+      // which alone is not secret-shaped. A redacted key means
+      // secret material was in a key; token-shaped leaves in the
+      // same object are its likely tail and scrub too. Prose,
+      // hash-chain leaves and verdict enums are preserved.
+      // Gated key-shard shape (same gate as scanPayloadSnap r58):
+      // anchor/digit/mixed-case+digit token keys that are not known
+      // schema fields. Benign camelCase id keys match the shape, so
+      // renaming/scrubbing additionally requires the ORIGINAL object
+      // to scan secret-shaped (or a key already redacted upstream).
+      const gatedKey = (k) => k.length >= 4 && k.length <= 64
+        && !KNOWN_FIELDS.has(k.toLowerCase().replace(/[^a-z0-9]/g, ""))
+        && (/^(sk-|sk_|AKIA|ASIA|ghp_|github_pat_|xox[baprs]-|eyJ|AIza|glpat-|npm_|pypi-|hf_)/.test(k)
+            || /^\d{6,19}$/.test(k)
+            || (k.length >= 8 && /\d/.test(k) && /[a-z]/.test(k) && /[A-Z]/.test(k)));
+      let hasRedactedKey = false, hasGatedKey = false;
+      { const stack = [out];
+        while (stack.length && !hasRedactedKey) { const v = stack.pop();
+          if (v && typeof v === "object" && !(v instanceof Date)) {
+            if (!Array.isArray(v) && Object.keys(v).some((k) => k.startsWith("[REDACTED") || k.toLowerCase() === "<redacted>")) hasRedactedKey = true;
+            else for (const x of Object.values(v)) stack.push(x);
+          } } }
+      if (value && typeof value === "object") {
+        const stack = [value];
+        while (stack.length && !hasGatedKey) { const v = stack.pop();
+          if (v && typeof v === "object" && !(v instanceof Date)) {
+            if (!Array.isArray(v) && Object.keys(v).some(gatedKey)) hasGatedKey = true;
+            else for (const x of Object.values(v)) stack.push(x);
+          } }
+      }
+      let origSecret = hasRedactedKey;
+      if (!origSecret && hasGatedKey) { try { origSecret = scanPayload(value); } catch { origSecret = true; } }
+      if (origSecret) {
+        const HASH_KEYS2 = ["hash","prevHash","actionDigest","snapshotDigest","head","headMac","digest","checksum"];
+        const scrubTails = (v, d = 0, key = "") => {
+          if (typeof v === "string")
+            return !HASH_KEYS2.includes(key) && key !== "decision" && key !== "codes"
+              && /^[A-Za-z0-9_+/=-]{8,}$/.test(v.trim()) ? "[REDACTED]" : v;
+          if (d > 12 || !v || typeof v !== "object" || v instanceof Date) return v;
+          if (Array.isArray(v)) return v.map((x) => scrubTails(x, d + 1, key));
+          // Rename every token-shaped non-schema key, not only gated
+          // ones: b64 key pieces (r25B-2) are 8-char fragments, some
+          // lowercase/no-digit, and renaming only gated keys made the
+          // exit scan pass with the remaining pieces verbatim.
+          return Object.fromEntries(Object.entries(v).map(([k, x], i) =>
+            [(gatedKey(k) || (k.length >= 4 && /^[A-Za-z0-9_+/=-]{4,}$/.test(k)
+              && !KNOWN_FIELDS.has(k.toLowerCase().replace(/[^a-z0-9]/g, ""))))
+              ? `[REDACTED:key${i}]` : k, scrubTails(x, d + 1, k)]));
+        };
+        out = scrubTails(out);
+      }
     }
     const prune = (v, d = 0, key = "") => typeof v === "string" && /^[0-9a-f]{64}$/.test(v)
         && ["hash","prevHash","actionDigest","snapshotDigest","head","headMac"].includes(key) ? ""
@@ -2195,6 +2248,7 @@ function scanPayloadSnap(snap) {
     const assertNotTruncated = () => { _scanBudgetCheck(); };
     let totalInvisible = 0;
     let sensitiveKey = false, marker = false, totalChars = 0, nodes = 0;
+    const keyShardList = [];
     // Round-46 C1: separator-prefixed shards (".OSFOD", " OSFOD",
     // "/AMPLE") and digit夾片 forms join only after normalization —
     // the raw join "AKIAI.OSFOD..." matched no pattern and evaluated
@@ -2381,11 +2435,52 @@ function scanPayloadSnap(snap) {
           totalChars += k.length; if (totalChars > 262_144) { marker = true; return; }
           if (isSensitiveKey(k, x)) sensitiveKey = true;
           allKeys.push(k);
-          strings.push(k); walk(x, d + 1, k);
+          strings.push(k);
+          // Round-58 key-shard join: keys were judged per-field only,
+          // so a secret split as {text: tail, params: {head: "v"}}
+          // (head 8-16 chars, e.g. "sk-proj-Ab3d" / "AKIA" / card
+          // digits as the key) evaluated allow and redact leaked
+          // both shards verbatim. Token-shaped keys that are not
+          // known schema fields join the cross-field shard corpus
+          // like values. Shape gate + cap keep benign key crowds
+          // from manufacturing joins or burning the scan budget:
+          // anchor-prefixed, digit-group, or mixed-case+digit keys
+          // only (plain lowercase word+digit keys — fieldname123,
+          // imagedata0 — are schema-shaped, excluded), at most 32.
+          if (keyShardList.length < 32 && k.length >= 4 && k.length <= 64 && shardStr(k)
+              && !KNOWN_FIELDS.has(k.toLowerCase().replace(/[^a-z0-9]/g, ""))
+              && (/^(sk-|sk_|AKIA|ASIA|ghp_|github_pat_|xox[baprs]-|eyJ|AIza|glpat-|npm_|pypi-|hf_)/.test(k)
+                  || /^\d{6,19}$/.test(k)
+                  || (k.length >= 8 && /\d/.test(k) && /[a-z]/.test(k) && /[A-Z]/.test(k)))) {
+            joinStrings.push(k); keyShardList.push(k);
+          }
+          walk(x, d + 1, k);
         }
       } finally { /* keep seen: shared subtree strings collected once; parent key check runs per site */ }
     };
     walk(snap, 0);
+    // Round-58 key+value pair joins: joinStrings alone did not
+    // reassemble {text:"NN7EXAMPLE", params:{AKIAIOSFOD:"v"}} (the
+    // value-split form hits via object shard joins). Pair each gated
+    // key shard with token-shaped values, both orders, bounded.
+    // Pair joins only for anchor/digit/mixed-case key shards: plain
+    // lowercase word+digit keys (fieldname123 crowd) stay joinStrings
+    // material only — pairing them doubled the 600-key crowd scan.
+    const pairKeys = keyShardList.filter((k) =>
+      /^(sk-|sk_|AKIA|ASIA|ghp_|github_pat_|xox[baprs]-|eyJ|AIza|glpat-|npm_|pypi-|hf_)/.test(k)
+      || /^\d{6,19}$/.test(k) || (/[a-z]/.test(k) && /[A-Z]/.test(k)));
+    if (pairKeys.length) {
+      const tokenVals = [...new Set(joinStrings.filter((x) =>
+        x.length >= 4 && x.length <= 128 && shardStr(x) && !keyShardList.includes(x)))];
+      let pairsMade = 0;
+      for (const k of pairKeys) {
+        for (const v of tokenVals) {
+          if (pairsMade >= 64) break;
+          pushShardJoins([k, v]); pairsMade++;
+        }
+        if (pairsMade >= 64) break;
+      }
+    }
     // Cross-field numeric/bool sharding (round35): codes in 2-7
     // element arrays / bool bits in <=40 chunks / numeric-object
     // values reassemble to the secret no single array reveals.

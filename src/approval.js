@@ -134,6 +134,21 @@ function identityAliases(x) {
   const did = /^did:[^:]+:(.+)$/i.exec(s);
   if (did) add(did[1]);
   if (s.includes(":")) add(s.split(":").pop());
+  // Round-58: the same local id also arrives path/email/dot-shaped —
+  // agent "agent1" self-approved as "users/agent1",
+  // "agent1@example.com", "org.agent1", "agent1:extra",
+  // "agent1\admin", "https://example.com/users/agent1". Segments of
+  // the core id (DID method-specific part, never scheme/method, so
+  // did:agent:alice vs did:human:bob stay distinct) are aliases on
+  // the deny side; structural labels (users/team/example/com...)
+  // are not identities and never alias.
+  const GENERIC_SEG = new Set(["http","https","mailto","urn","www","api","auth",
+    "user","users","team","org","organization","account","accounts","profile",
+    "profiles","member","members","group","groups","tenant","tenants",
+    "workspace","workspaces","example","com","net","io","co"]);
+  const core = did ? did[1] : s;
+  for (const seg of core.split(/[/\\@.:]+/))
+    if (seg && !GENERIC_SEG.has(seg.toLowerCase())) add(seg);
   return out;
 }
 
