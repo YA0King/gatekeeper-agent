@@ -4388,9 +4388,14 @@ function scanPayloadSnap(snap) {
               if (plausibleText(dec) && (ANCHOR_PREFIX_RE.test(dec.trim()) || /^(password|passwd|secret|api[_-]?key|credential|token)\s*[:=]/i.test(dec.trim()))) return true;
             }
           } catch {}
-          return scanString(t) && (ANCHOR_RE.test(t)
+          // Cheap necessary conditions first: scanString runs the full
+          // redact suite, and most of the 93 rotations carry no anchor /
+          // card / email shape at all. Pure predicates, so reordering
+          // the conjunction is verdict-identical (perf: 400-token scan).
+          return (ANCHOR_RE.test(t)
             || /^\d[\d .-]{11,24}\d$/.test(t) // rot47(payment card): Luhn judged by scanString
-            || /^[A-Za-z0-9_%+-]+(?:\.[A-Za-z0-9_%+-]+)*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(t));
+            || /^[A-Za-z0-9_%+-]+(?:\.[A-Za-z0-9_%+-]+)*@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(t))
+            && scanString(t);
         };
         for (let n = 1; n < 94; n++) {
           const d = str.replace(/[!-~]/g, (c) => String.fromCharCode(33 + (c.charCodeAt(0) - 33 + n) % 94));
