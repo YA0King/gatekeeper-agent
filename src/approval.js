@@ -159,12 +159,16 @@ function identityAliases(x) {
   // Round-60: hyphen/underscore/star/caret/dollar/middle-dot/
   // em-dash/emoji separators still self-approved ("agent1-admin",
   // "admin_agent1", "agent1🔥admin"). Sub-segments split on any
-  // non-alphanumeric run are aliases too, but only when >=3 chars
-  // and not pure digits — "agent-1" vs "human-1" must stay
-  // distinct (shared "1" is not an identity), and a bare numeric
-  // id keeps its full-form alias above.
+  // non-alphanumeric run are aliases too, but only when not pure
+  // digits — "agent-1" vs "human-1" must stay distinct (shared
+  // "1" is not an identity), and a bare numeric id keeps its
+  // full-form alias above. Round-61: the >=3-char floor let short
+  // ids self-approve ("al" as "al-admin", "a1" as "a1-admin",
+  // "x" as "x-admin"); short non-digit segments are aliases too.
+  // Deny-side only: a distinct approver sharing a 1-2 char segment
+  // ("hr" vs "hr-admin") is refused, never the reverse.
   for (const seg of core.split(/[^a-zA-Z0-9]+/))
-    if (seg.length >= 3 && !/^\d+$/.test(seg) && !GENERIC_SEG.has(seg.toLowerCase())) add(seg);
+    if (seg && !/^\d+$/.test(seg) && !GENERIC_SEG.has(seg.toLowerCase())) add(seg);
   return out;
 }
 

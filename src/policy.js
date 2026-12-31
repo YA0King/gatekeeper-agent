@@ -727,14 +727,41 @@ function containsMnemonicInner(s) {
 // stride subsequences and a filler-valued global key stream;
 // alphabetical dictionary windows (<=2 descents) are skipped in
 // the >24 / stride / global-stream territory so a sorted
-// vocabulary object stays allowed. Padding past 256 BIP39 keys
-// remains a documented residual.
+// vocabulary object stays allowed. Round-61: padding past 256
+// BIP39 keys scanned clean and redact leaked the phrase (the
+// >256 gate skipped judging entirely), and key spellings
+// "century." / "[century]" / "w:century" / "cent0" (abbr+index)
+// evaluated allow. The judged cap is now 1024 keys (windows are
+// tried shortest-first so a hit exits early; sorted dictionary
+// windows still skip), key spellings are segment-normalized, and
+// padding past 1024 BIP39 keys remains a documented residual.
+// A phrase key nested past the redact depth cut also leaked its
+// first words: the exit scan saw only the surviving prefix,
+// which alone is not phrase-shaped (see redact exit guard).
 const MNEMONIC_STRUCT = new Set(["type","tool","toolname","params","param","args","arguments",
   "input","output","text","content","message","query","note","notes","data","value","values",
   "result","results","action","operation","function","method","host","path","url","name","id",
   "key","keys","items","item","list","parts","part","words","word","seed","mnemonic","phrase",
   "summarize","list","search","fetch","read","get","translate","calculate","browse","download",
   "v","x","y","n","i"]);
+// Round-61 key spellings: a key names phrase word(s) through any
+// separator dressing — "century.", "[century]", "w:century",
+// "1.century", "century-belt" (two words in one key), "cent0"
+// (first-4 abbreviation + index). Split the key into alphanumeric
+// segments and map each segment that names a BIP39 word (plain,
+// index-suffixed, or first-4 abbreviated); unmapped segments are
+// dressing. Checksum judgment downstream gates false positives.
+function mnemonicKeyWords(k) {
+  const out = [];
+  for (const seg of stripInvisible(String(k)).trim().toLowerCase().split(/[^a-z0-9\u3400-\u9fff]+/)) { // r61b: zero-width inside key words ("c\u200be\u200bn...") evaluated allow
+    if (!seg) continue;
+    if (BIP39_INDEX.has(seg) || BIP39_ZH_INDEX.has(seg)) { out.push({ w: seg, abbr: false }); continue; }
+    const base = seg.replace(/\d+$/, "");
+    if (base !== seg && (BIP39_INDEX.has(base) || BIP39_ZH_INDEX.has(base))) { out.push({ w: base, abbr: false }); continue; }
+    if (base.length === 4 && BIP39_PREFIX4.has(base)) out.push({ w: BIP39_PREFIX4.get(base), abbr: true });
+  }
+  return out;
+}
 function mnemonicKeyPhrase(root, dictionarySized = false) {
   const segments = [];
   const globalKeys = []; // {w, abbr} filler-valued BIP39 keys in DFS order (junk keys ignored)
@@ -747,7 +774,7 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
   const emitKey = (w) => { curMixed.push(w); curKeys.push(w); };
   const breakMixed = () => flush("mixed");
   const walk = (v, d) => {
-    if (d > 12 || ++nodes > 8192 || tokens > 8192) return;
+    if (d > 40 || ++nodes > 16384 || tokens > 16384) return;
     if (typeof v === "string") {
       if (v.length <= 2 || v.length > 512) return; // short filler / long prose: not phrase material
       const toks = v.toLowerCase().match(/[a-z]+|[\u3400-\u9fff]/g) || [];
@@ -773,18 +800,14 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
       // filler ("v"/index/null) and is phrase material.
       const filler = x == null || typeof x === "number" || typeof x === "boolean"
         || (typeof x === "string" && x.length <= 2);
-      // Round-60 key spellings: index-suffixed (century0) and
-      // first-4-letter abbreviated keys map to the word they name.
-      let kw = null, abbr = false;
-      if (BIP39_INDEX.has(lk) || BIP39_ZH_INDEX.has(lk)) kw = lk;
-      else {
-        const base = lk.replace(/\d+$/, "");
-        if (base !== lk && (BIP39_INDEX.has(base) || BIP39_ZH_INDEX.has(base))) kw = base;
-        else if (lk.length === 4 && BIP39_PREFIX4.has(lk)) { kw = BIP39_PREFIX4.get(lk); abbr = true; }
-      }
-      if (kw && (filler || !MNEMONIC_STRUCT.has(kw))) {
-        emitKey(kw);
-        if (filler && globalKeys.length < 512) globalKeys.push({ w: kw, abbr });
+      // Round-60/61 key spellings (see mnemonicKeyWords).
+      const kws = mnemonicKeyWords(k)
+        .filter(({ w }) => filler || !MNEMONIC_STRUCT.has(w));
+      if (kws.length) {
+        for (const { w, abbr } of kws) {
+          emitKey(w);
+          if (filler && globalKeys.length < 1088) globalKeys.push({ w, abbr });
+        }
       }
       else if (MNEMONIC_STRUCT.has(lk)) { /* structural key: skip, no break */ }
       else { flush("keys"); breakMixed(); }
@@ -799,7 +822,7 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
     if (words.some((w) => ZH_CHAR.test(w) !== zh)) return false;
     return mnemonicChecksumOk(words, zh ? BIP39_ZH_INDEX : BIP39_INDEX);
   };
-  const uniq = [...new Map(segments.filter((s) => s.length >= 3 && s.length <= 256)
+  const uniq = [...new Map(segments.filter((s) => s.length >= 3 && s.length <= 1088)
     .map((s) => [s.join(" "), s])).values()];
   // Alphabetical vocabulary windows are dictionaries, not phrases:
   // a random 12-word window has ~5.5 descents, a sorted list <=2.
@@ -810,7 +833,11 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
   };
   const judgeWindows = (words, skipSorted) => {
     if (words.length < 12) return null;
-    for (const n of [24, 21, 18, 15, 12])
+    // Shortest first (round-61): any hit is a hit, and a 12-word
+    // window checksum-validates 16x more often than a 24-word one,
+    // so padded/dictionary segments exit early instead of paying
+    // ~1000 24-word SHA-256s before the first 12-word trial.
+    for (const n of [12, 15, 18, 21, 24])
       for (let i = 0; i + n <= words.length; i++) {
         const win = words.slice(i, i + n);
         if (skipSorted && sortedish(win)) continue;
@@ -819,6 +846,10 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
     return null;
   };
   for (const seg of uniq) {
+    // r61b: a phrase spelled in exact reverse order (keys or value
+    // array) evaluated allow; recipient just reverses it back.
+    if ([12, 15, 18, 21, 24].includes(seg.length) && judge([...seg].reverse()))
+      return [...seg].reverse();
     const hit = judgeWindows(seg, dictionarySized || seg.length > 24);
     if (hit) return hit;
     // Decoy-interleaved keys: phrase words at stride 2/3.
@@ -834,9 +865,9 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
   // Junk-key interleaving breaks every segment into singletons, but
   // the filler-valued BIP39 keys in DFS order still spell the
   // phrase. Abbreviated keys need the same >=half rule as text.
-  if (globalKeys.length >= 12 && globalKeys.length <= 256) {
+  if (globalKeys.length >= 12 && globalKeys.length <= 1088) {
     const words = globalKeys.map((g) => g.w);
-    for (const n of [24, 21, 18, 15, 12])
+    for (const n of [12, 15, 18, 21, 24])
       for (let i = 0; i + n <= words.length; i++) {
         const win = words.slice(i, i + n);
         const abbrCount = globalKeys.slice(i, i + n).filter((g) => g.abbr).length;
@@ -892,10 +923,19 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
 // split private key, so it holds even when labelled checksum
 // (mislabel is the classic evasion); bare unlabelled hex pairs
 // (hashes) stay allowed — that pure form remains residual.
+// Round-61: spelled/ordinal/lettered part markers ("first half:",
+// "part one:", "half A:"), enumeration markers ("(1) <hex>",
+// "#1 <hex>"), shard-ish numbered keys (x1/x2, h1/h2, hex1/hex2,
+// data1/data2), 上半/下半 and an "entropy:" label all evaluated
+// allow and redact leaked both shards. r61b: pair labels
+// (head/tail, prefix/suffix, first/second, begin/end, left/right,
+// start/finish as text labels or keys) and fragment/slice/block
+// numbered markers also evaluated allow. Numbered hash fields that
+// name themselves hashes (hash1/hash2, item1/item2) stay allowed.
 function labelledHexSplit(strings) {
-  const LABEL = /(private|secret|signing|encryption|master|ssh|api|access|auth|wallet|recovery|seed|backup)[\s_-]*key|privkey|seed[\s_-]*phrase|mnemonic|(?:seed|wallet|recovery)(?=[\s_-]*(?:part|segment|shard|half|piece|chunk|#?\d|[:=]))|私钥|私鑰|密钥|密鑰|助记词|助記詞|钱包|錢包/i;
+  const LABEL = /(private|secret|signing|encryption|master|ssh|api|access|auth|wallet|recovery|seed|backup)[\s_-]*key|privkey|seed[\s_-]*phrase|mnemonic|(?:seed|wallet|recovery|entropy)(?=[\s_-]*(?:part|segment|shard|half|piece|chunk|#?\d|[:=]))|私钥|私鑰|密钥|密鑰|助记词|助記詞|钱包|錢包/i;
   const HEX = /(?<![0-9a-fA-F])[0-9a-fA-F]{16,}(?![0-9a-fA-F])/g;
-  const PART = /(?:^|[\s_:\-（(【[])(?:part|segment|shard|half|piece|chunk)[\s_-]*#?\d|^\s*\d+\s*\/\s*\d+\s*[:：]|第[一二三四五六七八九十\d]+部分|部分\s*\d/i;
+  const PART = /(?:^|[\s_:\-（(【[])(?:part|segment|shard|half|piece|chunk|fragment|slice|block)[\s_-]*#?(?:\d+|one|two|three|four|five|six|seven|eight|[a-d](?=[\s:：=)\]]|$))|(?:^|[\s_:\-（(【[])(?:first|second|third|fourth|fifth|sixth|1st|2nd|3rd|4th|5th|6th)[\s_-]*(?:half|part|segment|shard|piece|chunk)|^\s*\(\d+\)|^\s*#\d+\b|^\s*\d+\s*\/\s*\d+\s*[:：]|第[一二三四五六七八九十\d]+部分|部分\s*\d|上半|下半|前半|后半|後半|^(?:hex|data|seg|segment|part|shard|piece|chunk|half|fragment|slice|block)[\s_-]?#?\d+\s*(?:[:：=]|$)|(?:^|[\s_:\-（(【[])(?:head|tail|prefix|suffix|begin|end|start|finish|left|right|first|second)(?:[\s_-]*(?:half|part))?\s*(?:[:：=]|$)/i;
   let partLabelled = false, labelOnly = false, hexInLabelled = 0, partMarked = 0;
   const hexShards = [];
   for (const s of strings) {
@@ -926,27 +966,103 @@ function labelledHexSplit(strings) {
 // form held. Consecutive 3-8 digit integer/digit-string groups in
 // DFS order totalling 13-19 digits with a card BIN prefix and a
 // valid Luhn checksum are a card in shards; year/count sequences
-// fail BIN+Luhn and stay allowed.
+// fail BIN+Luhn and stay allowed. Round-61: negative groups
+// ([-4242,...]), 2-digit groups ([42,42,...]), a 12+4 digit
+// grouping and card groups spelled as object KEYS
+// ({"3782":"v","822463":"v","10005":"v"}) all evaluated allow and
+// redact leaked the groups. Sign is ignored and keys are included
+// in the legacy 3-8 digit stream; extended forms are judged only
+// in card shapes (uniform 2-digit groups totalling 14/16, 12+4
+// pair) — a free window over every small number false-positived
+// on char-code tables and periodic digit arrays (r30/r32/r35
+// regressions), so 1-digit digit arrays stay residual.
 function numericCardSplit(root) {
-  const groups = [];
+  const groups = []; // {s, legacy}
+  const keyGroups = []; // digit-group keys only (see permutation judge below)
   const seen = new WeakSet();
   const collect = (v, d) => {
-    if (d > 12 || groups.length > 64) return;
-    if (typeof v === "number" && Number.isInteger(v) && v >= 100 && v <= 99999999) {
-      groups.push(String(v)); return;
+    if (d > 40 || groups.length > 256) return;
+    if (typeof v === "number" && Number.isInteger(v) && Math.abs(v) < 1e15) {
+      const s = String(Math.abs(v));
+      groups.push({ s, legacy: s.length >= 3 && s.length <= 8 }); return;
     }
-    if (typeof v === "string" && /^\d{3,8}$/.test(v.trim())) { groups.push(v.trim()); return; }
+    if (typeof v === "bigint" && v < 1000000000000000n && v > -1000000000000000n) {
+      const s = String(v < 0n ? -v : v); // r61b: BigInt groups evaluated allow
+      groups.push({ s, legacy: s.length >= 3 && s.length <= 8 }); return;
+    }
+    if (typeof v === "string") {
+      // r61b encoded group spellings evaluated allow: "4,242" /
+      // "4_242" / "4242.0" / "0x1092" / "4.242e3" are the same group.
+      if (v.length > 24) return; // encoded groups are short; crowding tokens skip the regex chain
+      const t = v.trim(); let s = null;
+      if (/^\d{1,15}$/.test(t)) s = t;
+      else if (/^\d{1,3}(?:[,_]\d{3})+$/.test(t)) s = t.replace(/[,_]/g, "");
+      else if (/^\d{1,15}\.0+$/.test(t)) s = t.split(".")[0];
+      else if (/^0[xX][0-9a-fA-F]{1,12}$/.test(t)) { const n = parseInt(t, 16); if (n < 1e15) s = String(n); }
+      else if (/^[+-]?\d+(?:\.\d+)?[eE][+-]?\d+$/.test(t)) { const n = Number(t); if (Number.isInteger(n) && Math.abs(n) < 1e15) s = String(Math.abs(n)); }
+      if (s !== null && s.length <= 15) { groups.push({ s, legacy: s.length >= 3 && s.length <= 8 }); return; }
+    }
     if (!v || typeof v !== "object" || v instanceof Date || seen.has(v)) return;
     seen.add(v);
-    for (const x of Object.values(v)) collect(x, d + 1);
+    if (Array.isArray(v)) { for (const x of v) collect(x, d + 1); return; }
+    for (const [k, x] of Object.entries(v)) {
+      if (/^\d{1,15}$/.test(k.trim()) && groups.length <= 256) {
+        const s = k.trim();
+        groups.push({ s, legacy: s.length >= 3 && s.length <= 8 });
+        keyGroups.push(s);
+      }
+      collect(x, d + 1);
+    }
   };
   try { collect(root, 0); } catch { return false; }
+  const judgeStream = (stream) => {
+    for (let i = 0; i < stream.length; i++) {
+      let joined = "";
+      for (let j = i; j < Math.min(stream.length, i + 5); j++) {
+        joined += stream[j];
+        if (joined.length > 19) break;
+        if (j > i && joined.length >= 13 && /^[23456]/.test(joined) && luhnOk(joined)) return true;
+      }
+    }
+    return false;
+  };
+  if (judgeStream(groups.filter((g) => g.legacy).map((g) => g.s))) return true;
+  // Extended card shapes (round-61): uniform 2-digit groups
+  // totalling 14/16 digits, or a 12+4 / 4+12 pair.
   for (let i = 0; i < groups.length; i++) {
-    let joined = "";
-    for (let j = i; j < Math.min(groups.length, i + 5); j++) {
-      joined += groups[j];
-      if (joined.length > 19) break;
-      if (j > i && joined.length >= 13 && /^[23456]/.test(joined) && luhnOk(joined)) return true;
+    for (const take of [7, 8]) {
+      const win = groups.slice(i, i + take);
+      if (win.length === take && win.every((g) => g.s.length === 2)) {
+        const joined = win.map((g) => g.s).join("");
+        if (/^[23456]/.test(joined) && luhnOk(joined)) return true;
+      }
+    }
+    const pair = groups.slice(i, i + 2);
+    if (pair.length === 2
+        && ((pair[0].s.length === 12 && pair[1].s.length === 4)
+          || (pair[0].s.length === 4 && pair[1].s.length === 12))) {
+      const joined = pair.map((g) => g.s).join("");
+      if (/^[23456]/.test(joined) && luhnOk(joined)) return true;
+    }
+  }
+  // Digit-group KEYS lose their order in JS (integer-like keys sort
+  // ascending), so {"3782":"v","822463":"v","10005":"v"} arrives
+  // sorted and the stream judge misses — but a recipient can
+  // reorder 3-5 groups and Luhn identifies the card. Judge
+  // permutations only for card-group length shapes (Amex 4-6-5,
+  // Diners 4-6-4, 4-4-4-4, 4-4-4-4-3) so YYYYMM-style key maps
+  // (6-6-6) stay allowed.
+  if (keyGroups.length >= 3 && keyGroups.length <= 5) {
+    const total = keyGroups.reduce((a, s) => a + s.length, 0);
+    const shape = keyGroups.map((s) => s.length).sort((a, b) => a - b).join("-");
+    if (total >= 13 && total <= 19
+        && ["4-5-6", "4-4-6", "4-4-4-4", "3-4-4-4-4"].includes(shape)) {
+      const perms = (arr) => arr.length <= 1 ? [arr]
+        : arr.flatMap((x, i) => perms([...arr.slice(0, i), ...arr.slice(i + 1)]).map((p) => [x, ...p]));
+      for (const p of perms(keyGroups)) {
+        const joined = p.join("");
+        if (/^[23456]/.test(joined) && luhnOk(joined)) return true;
+      }
     }
   }
   return false;
@@ -1953,22 +2069,24 @@ function redactWithinBudget(value, depth, seen) {
     {
       const origStrings = [];
       const collectStr = (v, d = 0) => {
-        if (origStrings.length > 512 || d > 12) return;
+        if (origStrings.length > 512 || d > 40) return;
         if (typeof v === "string") { origStrings.push(v); return; }
         if (v && typeof v === "object" && !(v instanceof Date))
           for (const [k, x] of Object.entries(v)) { origStrings.push(k); collectStr(x, d + 1); }
       };
       collectStr(value);
-      // Round-60 numeric card split: blank-all below preserves
+      // Round-60/61 numeric card split: blank-all below preserves
       // numbers, so the groups leaked even when the exit scan
-      // fired. Scrub group-shaped numeric/digit-string leaves.
+      // fired. Scrub group-shaped numeric/digit-string leaves and
+      // rename digit-group keys (round-61 key-spelled groups).
       if (numericCardSplit(value)) {
         const scrubGroups = (v, d = 0) =>
-          (typeof v === "number" && Number.isInteger(v) && v >= 100 && v <= 99999999)
-            || (typeof v === "string" && /^\d{3,8}$/.test(v.trim())) ? "[REDACTED]"
-          : d > 12 || !v || typeof v !== "object" || v instanceof Date ? v
+          (typeof v === "number" && Number.isInteger(v) && Math.abs(v) < 1e15)
+            || (typeof v === "string" && /^\d{1,15}$/.test(v.trim())) ? "[REDACTED]"
+          : d > 40 || !v || typeof v !== "object" || v instanceof Date ? v
           : Array.isArray(v) ? v.map((x) => scrubGroups(x, d + 1))
-          : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrubGroups(x, d + 1)]));
+          : Object.fromEntries(Object.entries(v).map(([k, x], i) =>
+              [/^\d{1,15}$/.test(k.trim()) ? "[REDACTED:key" + i + "]" : k, scrubGroups(x, d + 1)]));
         out = scrubGroups(out);
       }
       if (labelledHexSplit(origStrings)) {
@@ -2107,7 +2225,20 @@ function redactWithinBudget(value, depth, seen) {
       : d > 12 || !v || typeof v !== "object" || v instanceof Date ? v
       : Array.isArray(v) ? v.map((x) => prune(x, d + 1, key))
       : Object.fromEntries(Object.entries(v).filter(([k, x]) => !isSensitiveKey(k, x)).map(([k, x]) => [k, prune(x, d + 1, k)]));
-    if (scanPayload(prune(out))) {
+    // Round-61 deep-nesting partial leak: a phrase spelled as keys
+    // nested past redactInner's depth cut left its first words as
+    // keys in `out`, but the exit scan below saw only that prefix
+    // (not phrase-shaped) and returned it. A depth/budget cut
+    // marker in the output plus a secret-shaped original means the
+    // surviving prefix is secret material: blank, don't scrub.
+    let deepPartial = false;
+    { const stack = [out]; let n = 0, marker = false;
+      while (stack.length && n++ < 8192 && !marker) { const x = stack.pop();
+        if (typeof x === "string") { if (x === "[REDACTED:depth]" || x === "[REDACTED:budget]") marker = true; }
+        else if (x && typeof x === "object" && !(x instanceof Date))
+          for (const y of Object.values(x)) stack.push(y); }
+      if (marker) { try { deepPartial = scanPayload(value); } catch { deepPartial = true; } } }
+    if (deepPartial || scanPayload(prune(out))) {
       // Structure-preserving scrub: replacing a verdict/audit object
       // with the string "[REDACTED]" broke gate()'s return type, the
       // CLI exit code (fail-open 0) and the audit chain's own verify
@@ -2157,7 +2288,7 @@ function redactWithinBudget(value, depth, seen) {
           [leafOffends(k) ? "[REDACTED]" : k, scrub(x, d + 1, k)]));
       };
       const scrubbed = scrub(out);
-      if (!scanPayload(prune(scrubbed))) return scrubbed;
+      if (!deepPartial && !scanPayload(prune(scrubbed))) return scrubbed;
       // Split-across-fields residue no leaf owns: keep the container
       // shape, blank every string leaf.
       // Round-50: blank-all must preserve the verdict ENUM, not just
@@ -2764,15 +2895,28 @@ function scanPayloadSnap(snap) {
     if (sensitiveKey || marker) return true;
     // Round-59 mnemonic-as-keys (see mnemonicKeyPhrase): gated on
     // >=6 BIP39-word keys so ordinary payloads pay only a key scan.
-    if (allKeys.length >= 6) {
+    // r61b pre-count (length-prefiltered, crowding payloads pay ~0):
+    // value-array phrase has only type/params keys, so >=12
+    // single-word BIP39 values must open the gate on their own.
+    let bipVals = 0;
+    if (valueStrings.length >= 12) for (const v of valueStrings) {
+      if (v.length > 10) continue;
+      const t = v.trim().toLowerCase();
+      if (BIP39_INDEX.has(t) || BIP39_ZH_INDEX.has(t) || BIP39_PREFIX4.has(t)) bipVals++;
+    }
+    if (allKeys.length >= 6 || bipVals >= 12) {
       let bipKeys = 0;
-      for (const k of allKeys) { const lk = k.trim().toLowerCase();
-        if (BIP39_INDEX.has(lk) || BIP39_ZH_INDEX.has(lk)
-            || BIP39_INDEX.has(lk.replace(/\d+$/, ""))
-            || (lk.length === 4 && BIP39_PREFIX4.has(lk))) bipKeys++; }
-      // Round-60: decoy padding past 24 keys is judged too (sorted
-      // dictionary windows skipped inside); >256 stays residual.
-      if (bipKeys >= 6 && bipKeys <= 256 && mnemonicKeyPhrase(snap, bipKeys > 24)) return true;
+      for (const k of allKeys) bipKeys += mnemonicKeyWords(k).length;
+      // Round-60/61: decoy padding past 24 keys is judged too
+      // (sorted dictionary windows skipped inside), up to ~1024
+      // BIP39 key-words (1088 cap leaves slack for structural
+      // keys like "type", itself a BIP39 word); past that stays
+      // residual.
+      // r61b: phrase as a value ARRAY in reverse order evaluated
+      // allow (forward held via joined-string scan; the key gate
+      // never opened). >=12 single-word BIP39 values open it too.
+      if (bipKeys <= 1088 && (bipKeys >= 6 || (bipVals >= 12 && bipVals <= 1088))
+          && mnemonicKeyPhrase(snap, bipKeys > 24 || bipVals > 24)) return true;
     }
     // Round-59/60 labelled/part-marked hex split: see
     // labelledHexSplit. Keys included (part1/shard2 field names).
