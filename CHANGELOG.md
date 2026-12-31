@@ -9,6 +9,7 @@
 - Windows input: BOM/UTF-16 via parseActionJson and CLI stdin/policy; CONIN$/CONOUT$/COM0/superscript device names and non-final ADS refused.
 - False-positive guard: benign hotel sentence allows.
 - Test runner: serial mode now runs every file and aggregates failures (`--bail` restores stop-at-first-failure), so one environment-sensitive perf threshold no longer hides later files. Known residual on a shared 1.5-CPU VM: the r25B-5 400-token perf threshold (1500ms) can exceed budget under load; correctness assertions in that test still pass.
+- Perf (2026-12-31): rotN94 candidate check now tests the cheap anchor/card/email shapes before the full scanString suite (pure-predicate conjunction reorder, verdict-identical; no detection coverage changed). 400-token scan cold ~1.84s -> ~0.57s, fresh-token ~0.89s -> ~0.47s on the shared VM; r25B-5 passes in-file (~0.53s). Other crowding/perf shapes (r26B3+P3, r34B5) remain load-sensitive on this VM, failing identically before and after.
 - Tests 611 -> 632 (round50: 10, round51: 4, round52: 5, round54: 1, round57: 1).
 
 ## Round 49 (2026-12-26, hunters A/B/C)
