@@ -1,5 +1,12 @@
 # Changelog
 
+## Round 60 (2027-01-01, self-audit)
+- Mnemonic-as-keys decoy padding: phrase keys + 13 decoy BIP39 keys (>24 total), decoy-interleaved keys (stride 2), junk-key interleaving, index-suffixed keys (century0) and first-4-letter keys evaluated allow and redact leaked the phrase. Key segments up to 256 are now window-judged (alphabetical dictionary windows skipped, so a sorted vocabulary object stays allowed), plus stride subsequences and a filler-valued global key stream. Padding past 256 BIP39 keys remains residual.
+- Numeric card split: [4242,4242,4242,4242], mixed number/string groups, nested arrays and Amex 4-6-5 grouping evaluated allow and redact leaked every group (blank-all preserves numbers). Consecutive 3-8 digit groups totalling 13-19 digits with card BIN + Luhn now hold and scrub; year/count sequences stay allowed.
+- Hex split labels: api-key / privkey / wallet / recovery / seed / 密钥 labels, bare part markers ("part 1:" + "part 2:", "1/2:" + "2/2:") and part1/shard2 keys beside hex values evaluated allow. Part-marked hex totalling >=64 now holds and scrubs both shards; bare unlabelled hex pairs (two MD5-shaped halves / hashes) stay allowed — the pure unlabelled form remains residual.
+- Self-approval alias separators: agent1-admin, admin_agent1, agent1*admin, agent1^admin, agent1$admin, agent1·admin, agent1—admin and emoji-separated forms self-approved; sub-segments (>=3 chars, non-numeric) are now deny-side aliases, distinct approvers (human-owner, agent-1 vs human-1) still approve.
+- Tests 641 -> 647 (test/dig-round60-20270101.test.js, 6 tests). Full serial regression: 647/647 across 72 files pass, exit=0 (this is a regression result, not a claim of no vulnerabilities).
+
 ## Round 59 (2026-12-31, self-audit)
 - Mnemonic-as-keys: a checksum-valid phrase spelled as object keys (plain, one key per nested object, or half keys + half text field) evaluated allow and redact leaked every word in order. Key word-segments are now checksum-judged (12-24 words, or 2-3 segments totalling a phrase length in any order); >24 BIP39 keys is a dictionary object and is not judged (phrase+decoy padding past 24 remains residual).
 - Self-approval alias: plus-addressing (agent1+owner@example.com), display-name forms (Human <agent1@example.com>, "agent1" <human@example.com>), "agent1 (admin)" and | , ~ & delimiters self-approved; distinct approvers still approve.
