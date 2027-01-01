@@ -355,6 +355,30 @@ function recoveryCodeShaped(v) {
   }
   return false;
 }
+// Round-67: byte-array secret under a sensitive label —
+// {key:[159,134,...x32]}, {seed:["9f","86",...]},
+// {key:["159","134",...]}, nested [[16],[16]] evaluated allow
+// (or held on evaluate via DATA_CLASS/SECRET_SHAPED while
+// scan/redact leaked every byte: key/seed/signature/wallet/
+// entropy labels). A flat/nested array of 16-64 byte-shaped
+// elements (int 0-255, decimal string, or 2-hex string) under a
+// sensitive-token key (or wallet/entropy) is key material in
+// list form. Unlabelled byte arrays and hash/digest/bytes
+// labels stay allowed — indistinguishable from hashes/image
+// data (residual); short arrays (<16) stay metadata.
+function byteArrayShaped(v, d = 0) {
+  if (!Array.isArray(v) || d > 2) return false;
+  const flat = [];
+  for (const x of v) {
+    if (Array.isArray(x)) { if (d >= 2) return false; flat.push(...x); }
+    else flat.push(x);
+  }
+  if (flat.length < 16 || flat.length > 64) return false;
+  return flat.every((x) =>
+    (typeof x === "number" && Number.isInteger(x) && x >= 0 && x <= 255)
+    || (typeof x === "string" && (/^[0-9a-fA-F]{2}$/.test(x.trim())
+        || (/^\d{1,3}$/.test(x.trim()) && Number(x) <= 255))));
+}
 function secretShapedValue(tokens, v) {
   if (v == null || typeof v === "boolean") return false;
   if (Array.isArray(v)) return v.some((x) => secretShapedValue(tokens, x)); // key/seed: ["hunter2hunter2"] is the same credential in a list
@@ -492,6 +516,9 @@ export function isSensitiveKey(k, value) { try { k = typeof k === 'string' ? k :
   const hit = etoks.some((t) => SENSITIVE_TOKENS.has(t) || /^(password|passwd|token|secret|apikey|pin|otp)\d+$/.test(t))
     || SENSITIVE_TOKENS.has(joined0)
     || etoks.includes("passcode") || etoks.includes("sortcode");
+  // Round-67 byte-array under sensitive label (see byteArrayShaped).
+  if (byteArrayShaped(value) && (hit || ["wallet", "entropy"].includes(joined0)))
+    return true;
   if (!hit) return false;
   if (value === undefined) return true;
   const joined = tokens.join("");
@@ -865,6 +892,7 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
     return ORDINALS[lk] !== undefined || /^[a-z]$/.test(lk) || /^\d{1,2}$/.test(lk)
       || /^(w|word|words|seed|mnemonic|phrase|part|segment|shard|chunk|item|field|value|v|x|key)\d{0,2}$/.test(lk);
   };
+  const valueWords = []; // r67: single-word BIP39 values, any key/container, DFS order
   let curMixed = [], curKeys = [], nodes = 0, tokens = 0;
   const seen = new WeakSet();
   const flush = (which) => {
@@ -873,9 +901,24 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
   };
   const emitKey = (w) => { curMixed.push(w); curKeys.push(w); };
   const breakMixed = () => flush("mixed");
-  const walk = (v, d) => {
+  const walk = (v, d, key = "") => {
     if (d > 40 || ++nodes > 16384 || tokens > 16384) return;
     if (typeof v === "string") {
+      // Round-67: phrase words as single-word values under
+      // ARBITRARY keys ({fieldalpha:"abandon",...}) or split
+      // across mixed containers ([6 words,{x,y},6 words])
+      // evaluated allow and redact leaked every word — r66
+      // gated collection to labelled fields only. Collect every
+      // single-word BIP39 value in DFS order (structural-key
+      // values like type:"list" excluded); judged exact-length
+      // only below, since window trials over a long benign word
+      // stream hit the 4-bit checksum by chance. Padding the
+      // stream past a phrase length stays residual.
+      if (!["type", "tool", "toolname", "method", "action", "operation", "function"]
+          .includes(key.trim().toLowerCase())) {
+        const t = stripInvisible(v).trim().toLowerCase();
+        if (BIP39_INDEX.has(t) || BIP39_ZH_INDEX.has(t)) valueWords.push(t);
+      }
       if (v.length <= 2 || v.length > 512) return; // short filler / long prose: not phrase material
       const toks = v.toLowerCase().match(/[a-z]+|[\u3400-\u9fff]/g) || [];
       for (const tok of toks) {
@@ -925,7 +968,7 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
       // (r59/r61 regressions). Flush only on a non-phrase,
       // non-structural (junk) key, as before round 66.
       if (!kws.length && !MNEMONIC_STRUCT.has(lk)) { flush("keys"); breakMixed(); }
-      walk(x, d + 1);
+      walk(x, d + 1, k);
     }
   };
   try { walk(root, 0); } catch { return null; }
@@ -1036,6 +1079,14 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
         if (sortedHit) return sortedHit;
       }
     }
+  }
+  // Round-67: arbitrary-key / mixed-container single-word values
+  // (see collection above). Exact phrase length only, forward or
+  // exact-reverse; no windows (checksum FP over long streams).
+  if ([12, 15, 18, 21, 24].includes(valueWords.length)) {
+    if (judge(valueWords)) return valueWords;
+    const rev = [...valueWords].reverse();
+    if (judge(rev)) return rev;
   }
   // Half/half: 2-3 segments totalling a phrase length, any order
   // (keys-first or text-first in the object literal).
@@ -1156,6 +1207,50 @@ function labelledHexSplit(strings) {
     || (partLabelled && (hexInLabelled >= 32 || hexTotal >= 64))
     || (labelOnly && hexShards.length >= 2 && hexTotal >= 64)
     || (partMarked >= 2 && hexShards.length >= 2 && hexTotal >= 64);
+}
+// Round-67: small hex shard arrays — a 64-hex key spelled as
+// 16x4 / 32x2 / 64x1 pure-hex string leaves (or mixed small
+// shards, nested arrays, arbitrary-key object values) evaluated
+// allow and redact leaked every shard; the 32x2 form also
+// burned ~4s in the transform scan before allowing. The bare
+// judge above only collects shards >=9. Container-scoped exact
+// judge: >=16 leaves, each 1-4 hex, totalling exactly 64, at
+// least 8 distinct and 4 letter-bearing (repeated "aa" padding
+// and digit-only arrays stay allowed; 4x16 / 8x8 manifest
+// shapes stay residual). Judged before the heavy joins, so the
+// shape also stops burning scan budget.
+function smallHexShards(root) {
+  const judgeLeaves = (leaves) => leaves.length >= 16
+    && leaves.reduce((a, s) => a + s.length, 0) === 64
+    && new Set(leaves.map((s) => s.toLowerCase())).size >= 8
+    && leaves.filter((s) => /[a-fA-F]/.test(s)).length >= 4;
+  const hexLeaf = (x) => typeof x === "string" && /^[0-9a-fA-F]{1,4}$/.test(x.trim())
+    ? x.trim() : null;
+  const seen = new WeakSet();
+  const walk = (v, d) => {
+    if (d > 12 || !v || typeof v !== "object" || v instanceof Date || seen.has(v))
+      return false;
+    seen.add(v);
+    if (Array.isArray(v)) {
+      const leaves = [];
+      let allHex = true;
+      const flat = (arr, dd) => {
+        if (dd > 4) { allHex = false; return; }
+        for (const x of arr) {
+          if (Array.isArray(x)) flat(x, dd + 1);
+          else { const h = hexLeaf(x); if (h === null) allHex = false; else leaves.push(h); }
+        }
+      };
+      flat(v, 0);
+      if (allHex && judgeLeaves(leaves)) return true;
+      return v.some((x) => walk(x, d + 1));
+    }
+    const vals = Object.values(v);
+    if (vals.length >= 16 && vals.every((x) => hexLeaf(x) !== null)
+        && judgeLeaves(vals.map(hexLeaf))) return true;
+    return vals.some((x) => walk(x, d + 1));
+  };
+  try { return walk(root, 0); } catch { return false; }
 }
 // Round-60 numeric card split: [4242,4242,4242,4242] (and mixed
 // number/string groups, nested arrays, Amex 4-6-5 grouping)
@@ -3267,6 +3362,8 @@ function scanPayloadSnap(snap) {
     // Round-59/60 labelled/part-marked hex split: see
     // labelledHexSplit. Keys included (part1/shard2 field names).
     if (labelledHexSplit([...valueStrings, ...allKeys])) return true;
+    // Round-67 small hex shard arrays: see smallHexShards.
+    if (smallHexShards(snap)) return true;
     // Round-60 numeric/mixed card-group split: see numericCardSplit.
     if (numericCardSplit(snap)) return true;
     // Round-41: card split across fields WITH separators inside each
