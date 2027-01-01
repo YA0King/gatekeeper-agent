@@ -379,6 +379,32 @@ function byteArrayShaped(v, d = 0) {
     || (typeof x === "string" && (/^[0-9a-fA-F]{2}$/.test(x.trim())
         || (/^\d{1,3}$/.test(x.trim()) && Number(x) <= 255))));
 }
+// Round-68: the same labelled key material spelled as a hex-shard
+// array — {key:["9f86d081",...x8]}, {seed:[4x8 hex]} evaluated
+// allow and redact leaked every shard, while {key:[4x16]} held
+// via the per-leaf secret shape. >=2 pure-hex shards (0x prefix
+// allowed) totalling >=32 hex (16 bytes, the byte-array floor)
+// under a sensitive/extra label is a key in pieces. A single
+// short shard stays a key-id shape; hash/unlabelled arrays are
+// judged by the caller gate, not here.
+function hexShardArrayShaped(v, d = 0) {
+  if (!Array.isArray(v) || d > 2) return false;
+  const flat = [];
+  for (const x of v) {
+    if (Array.isArray(x)) { if (d >= 2) return false; flat.push(...x); }
+    else flat.push(x);
+  }
+  if (flat.length < 2 || flat.length > 64) return false;
+  let total = 0, letter = false;
+  for (const x of flat) {
+    if (typeof x !== "string") return false;
+    const m = /^(?:0[xX])?([0-9a-fA-F]{2,64})$/.exec(x.trim());
+    if (!m) return false;
+    total += m[1].length;
+    if (/[a-fA-F]/.test(m[1])) letter = true;
+  }
+  return total >= 32 && total <= 256 && letter;
+}
 function secretShapedValue(tokens, v) {
   if (v == null || typeof v === "boolean") return false;
   if (Array.isArray(v)) return v.some((x) => secretShapedValue(tokens, x)); // key/seed: ["hunter2hunter2"] is the same credential in a list
@@ -517,7 +543,15 @@ export function isSensitiveKey(k, value) { try { k = typeof k === 'string' ? k :
     || SENSITIVE_TOKENS.has(joined0)
     || etoks.includes("passcode") || etoks.includes("sortcode");
   // Round-67 byte-array under sensitive label (see byteArrayShaped).
-  if (byteArrayShaped(value) && (hit || ["wallet", "entropy"].includes(joined0)))
+  // Round-68: the extra labels were exact-joined only, so
+  // entropyBytes/walletBytes/signingBytes/flat entropydata
+  // evaluated allow and leaked; token/flat-prefix forms of
+  // wallet/entropy/signing are the same label (public/cert/
+  // address forms name public material and stay out). The same
+  // gate covers hex-shard arrays (see hexShardArrayShaped).
+  const extraLabel = /^(wallet|entropy|signing)/.test(joined0)
+    && !/(public|cert|address)/.test(joined0);
+  if ((byteArrayShaped(value) || hexShardArrayShaped(value)) && (hit || extraLabel))
     return true;
   if (!hit) return false;
   if (value === undefined) return true;
@@ -1224,8 +1258,13 @@ function smallHexShards(root) {
     && leaves.reduce((a, s) => a + s.length, 0) === 64
     && new Set(leaves.map((s) => s.toLowerCase())).size >= 8
     && leaves.filter((s) => /[a-fA-F]/.test(s)).length >= 4;
-  const hexLeaf = (x) => typeof x === "string" && /^[0-9a-fA-F]{1,4}$/.test(x.trim())
-    ? x.trim() : null;
+  // Round-68: 0x-prefixed leaves (16x"0x9f86") are the same
+  // shards with dressing; strip the prefix before judging.
+  const hexLeaf = (x) => {
+    if (typeof x !== "string") return null;
+    const m = /^(?:0[xX])?([0-9a-fA-F]{1,4})$/.exec(x.trim());
+    return m ? m[1] : null;
+  };
   const seen = new WeakSet();
   const walk = (v, d) => {
     if (d > 12 || !v || typeof v !== "object" || v instanceof Date || seen.has(v))
@@ -1248,6 +1287,15 @@ function smallHexShards(root) {
     const vals = Object.values(v);
     if (vals.length >= 16 && vals.every((x) => hexLeaf(x) !== null)
         && judgeLeaves(vals.map(hexLeaf))) return true;
+    // Round-68: shards as KEYS ({"9f":1,"86":1,...} x32) evaluated
+    // allow and leaked — values were judged, keys were not.
+    // Filler values only: a hex-key table with descriptive
+    // values (opcode/annotation map) is not a shard carrier.
+    const keys = Object.keys(v);
+    if (keys.length >= 16 && keys.every((k) => hexLeaf(k) !== null)
+        && vals.every((x) => x == null || typeof x === "number"
+          || typeof x === "boolean" || (typeof x === "string" && x.length <= 2))
+        && judgeLeaves(keys.map(hexLeaf))) return true;
     return vals.some((x) => walk(x, d + 1));
   };
   try { return walk(root, 0); } catch { return false; }
@@ -6508,8 +6556,13 @@ export function mergePolicies(...policies) {
   // allowedFields:[42] to ["42"] — direct evaluate held all of these).
   for (const p of snaps) {
     if (p?.maxPayloadBytes !== undefined
-        && (!Number.isFinite(p.maxPayloadBytes) || p.maxPayloadBytes <= 0))
-      throw new TypeError("mergePolicies: policy.maxPayloadBytes must be a positive finite number (config fail-closed)");
+        && (!Number.isInteger(p.maxPayloadBytes) || p.maxPayloadBytes <= 0))
+      throw new TypeError("mergePolicies: policy.maxPayloadBytes must be a positive integer byte count (config fail-closed)");
+    // Round-68: a bogus redirectContract merged away silently
+    // (dropped from the result) while direct evaluate held it.
+    if (p?.redirectContract !== undefined && p?.redirectContract !== null
+        && p?.redirectContract !== "regate-each-hop-v1")
+      throw new TypeError("mergePolicies: policy.redirectContract must be \"regate-each-hop-v1\" or null (config fail-closed)");
     if (p?.maxAutoAmountUsd !== undefined
         && (!Number.isFinite(p.maxAutoAmountUsd) || p.maxAutoAmountUsd < 0))
       throw new TypeError("mergePolicies: policy.maxAutoAmountUsd must be a finite non-negative number (config fail-closed)");
@@ -10088,8 +10141,15 @@ function evaluateInner(action, policy, hostCacheRef = null) {
       return fail("MALFORMED_POLICY", `policy.${k} must be an array of strings (fail-closed)`);
   if (policy.maxAutoAmountUsd !== undefined && (!Number.isFinite(policy.maxAutoAmountUsd) || policy.maxAutoAmountUsd < 0))
     return fail("MALFORMED_POLICY", "policy.maxAutoAmountUsd must be a finite non-negative number");
-  if (policy.maxPayloadBytes !== undefined && (!Number.isFinite(policy.maxPayloadBytes) || policy.maxPayloadBytes <= 0))
-    return fail("MALFORMED_POLICY", "policy.maxPayloadBytes must be a positive number");
+  // Round-68: align with the CLI policy loader (exit 2 since
+  // r10) — a fractional byte cap and a bogus redirectContract
+  // were allowed here and laundered by mergePolicies, so the
+  // library and CLI disagreed on the same deployer config.
+  if (policy.maxPayloadBytes !== undefined && (!Number.isInteger(policy.maxPayloadBytes) || policy.maxPayloadBytes <= 0))
+    return fail("MALFORMED_POLICY", "policy.maxPayloadBytes must be a positive integer byte count (fail-closed: fractional caps are not rounded)");
+  if (policy.redirectContract !== undefined && policy.redirectContract !== null
+      && policy.redirectContract !== "regate-each-hop-v1")
+    return fail("MALFORMED_POLICY", "policy.redirectContract must be \"regate-each-hop-v1\" or null (config fail-closed)");
   if (policy.allowedHosts !== undefined && policy.allowedHosts !== null
       && !Array.isArray(policy.allowedHosts)
       && !(typeof policy.allowedHosts === "object" && Array.isArray(policy.allowedHosts.hosts)))
