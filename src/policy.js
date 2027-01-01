@@ -447,6 +447,12 @@ export function isSensitiveKey(k, value) { try { k = typeof k === 'string' ? k :
     if (typeof value === "string") {
       const t = value.trim();
       if (joined0 === "emailaddress" && !t.includes("@")) return false;
+      // Round-64: a digitless MAC ("aa:bb:cc:dd:ee:ff") or IPv6
+      // ("abcd::efab") is plausible PII shape, not an enum — it
+      // fell into the exemption below (scan false, redact leaked).
+      if ((joined0 === "macaddress" && /^([0-9a-f]{2}[:-]){5,7}[0-9a-f]{2}$/i.test(t))
+          || (joined0 === "ipaddress" && /^[0-9a-f:]+$/i.test(t) && t.includes(":")))
+        return true;
       if (joined0 !== "homeaddress" && joined0 !== "emailaddress" && t.length <= 24
           && !/\d/.test(t)
           && (t.toLowerCase().match(/\b(zero|one|two|three|four|five|six|seven|eight|nine|oh|january|february|march|april|may|june|july|august|september|october|november|december)\b/g) || []).length < 3)
@@ -979,6 +985,13 @@ function labelledHexSplit(strings) {
     if (typeof s !== "string" || s.length > 4096) continue;
     const hexHere0 = [...s.matchAll(HEX)].reduce((a, m) => a + m[0].length, 0);
     for (const m of s.matchAll(HEX)) { hexShards.push(m[0].length); hexValues.push(m[0]); }
+    // Round-64: separator-encoded shard (colon/space/dash grouped
+    // hex, fingerprint style) beside a plain shard evaluated
+    // allow — the grouped form is the same hex material.
+    for (const m of s.matchAll(/(?<![0-9a-fA-F])(?:[0-9a-fA-F]{2}[:\- ]){7,}[0-9a-fA-F]{2}(?![0-9a-fA-F])|(?<![0-9a-fA-F])(?:[0-9a-fA-F]{4} ){3,}[0-9a-fA-F]{4}(?![0-9a-fA-F])/g)) {
+      const flat = m[0].replace(/[^0-9a-fA-F]/g, "");
+      if (flat.length >= 16 && flat.length % 2 === 0) { hexShards.push(flat.length); hexValues.push(flat); }
+    }
     // Part marker counts only beside hex material or as a short
     // key-like field name ("part1"); prose mentioning parts beside
     // unrelated hashes is not a split.
@@ -1000,8 +1013,11 @@ function labelledHexSplit(strings) {
   // form remains residual — but a split where NEITHER shard is a
   // standard digest length (16+48, 20+44, 18+46) is not a hash
   // pair; it is a 32-byte secret in two pieces.
-  const barePair = hexShards.length === 2 && hexTotal === 64
-    && hexShards.every((n) => n >= 16 && ![32, 40, 56, 64].includes(n))
+  // Round-64: three-shard split (20+20+24) likewise; hash-length
+  // shards (16+16+32) stay residual. Separator-encoded shards
+  // count at their flattened length (see collection above).
+  const barePair = hexShards.length >= 2 && hexShards.length <= 3 && hexTotal === 64
+    && hexShards.every((n) => n >= 12 && ![32, 40, 56, 64].includes(n))
     && hexValues.every((h) => /[a-fA-F]/.test(h));
   return barePair
     || (partLabelled && (hexInLabelled >= 32 || hexTotal >= 64))
@@ -1173,12 +1189,38 @@ function numericCardSplit(root) {
     };
     const seen2 = new WeakSet();
     let nodes = 0, hit = false;
+    // Round-64: cross-container split — the exact digit array
+    // split across two/three containers ([8],[8] / {a,b} / 6+5+5)
+    // and BCD split 4+4 evaluated allow and leaked. Leaves are
+    // collected in DFS order and judged only when the payload
+    // carries exactly 2-3 digit leaves (2 BCD leaves) totalling a
+    // card; decoy-padded splits stay residual because choosing a
+    // subset among many leaves is a Luhn-trial search (r63 FP).
+    const digitLeaves = [], bcdLeaves = [];
+    const leafOf = (vals) => {
+      if (vals.length >= 4 && vals.length <= 12) {
+        const ds = vals.map(digitOf);
+        if (ds.every((d) => d !== null)) { digitLeaves.push(ds.join("")); return; }
+      }
+      if (vals.length >= 3 && vals.length <= 6) {
+        let digits = "", anyBig = false;
+        for (const x of vals) {
+          const b = typeof x === "number" && Number.isInteger(x) ? x
+            : typeof x === "bigint" && x >= 0n && x <= 255n ? Number(x) : -1;
+          if (b < 0 || b > 0x99 || (b >> 4) > 9 || (b & 15) > 9) return;
+          if (b > 9) anyBig = true;
+          digits += String(b >> 4) + String(b & 15);
+        }
+        if (anyBig) bcdLeaves.push(digits);
+      }
+    };
     const walk = (v, d) => {
       if (hit || d > 40 || ++nodes > 16384) return;
       if (!v || typeof v !== "object" || v instanceof Date || seen2.has(v)) return;
       seen2.add(v);
       if (Array.isArray(v)) {
         if (v.length >= 7 && v.length <= 24 && judgeVals(v)) { hit = true; return; }
+        leafOf(v);
         for (const x of v) walk(x, d + 1);
         return;
       }
@@ -1186,10 +1228,20 @@ function numericCardSplit(root) {
       if (keys.length >= 7 && keys.length <= 24
           && keys.every((k, i) => k === String(i))
           && judgeVals(keys.map((k) => v[k]))) { hit = true; return; }
+      if (keys.length >= 4 && keys.length <= 12
+          && keys.every((k, i) => k === String(i))) leafOf(keys.map((k) => v[k]));
       for (const k of keys) walk(v[k], d + 1);
     };
     try { walk(root, 0); } catch { return false; }
     if (hit) return true;
+    if (digitLeaves.length >= 2 && digitLeaves.length <= 3) {
+      const joined = digitLeaves.join("");
+      if (joined.length >= 13 && joined.length <= 19 && cardDigits(joined)) return true;
+    }
+    if (bcdLeaves.length === 2) {
+      const joined = bcdLeaves.join("");
+      if (joined.length >= 13 && joined.length <= 19 && cardDigits(joined)) return true;
+    }
   }
   return false;
 }
@@ -2218,6 +2270,8 @@ function redactWithinBudget(value, depth, seen) {
       if (labelledHexSplit(origStrings)) {
         const scrubHex = (v, d = 0) => typeof v === "string"
             ? v.replace(/(?<![0-9a-fA-F])[0-9a-fA-F]{16,}(?![0-9a-fA-F])/g, "[REDACTED]")
+                .replace(/(?<![0-9a-fA-F])(?:[0-9a-fA-F]{2}[:\- ]){7,}[0-9a-fA-F]{2}(?![0-9a-fA-F])/g, "[REDACTED]")
+                .replace(/(?<![0-9a-fA-F])(?:[0-9a-fA-F]{4} ){3,}[0-9a-fA-F]{4}(?![0-9a-fA-F])/g, "[REDACTED]")
           : d > 12 || !v || typeof v !== "object" || v instanceof Date ? v
           : Array.isArray(v) ? v.map((x) => scrubHex(x, d + 1))
           : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrubHex(x, d + 1)]));
@@ -6995,8 +7049,15 @@ function decodePath(v) {
   // human readers treat them as separators, so sensitivity
   // judging does too. (Fullwidth ／＼ already NFKC-fold in
   // stripInvisible.)
-  let out = stripInvisible(v).replace(/\u0000/g, "")
-    .replace(/[\u2044\u2215\u2216\u2571\u29f5\u29f6\u29f7\u29f8]/g, "/");
+  // Round-64: Cyrillic/Greek homoglyph components (etc/p<cy-a>sswd,
+  // .<cy-e>nv) evaluated allow — skeleton-fold like key scanning.
+  // Overlong percent forms (%c0%af = "/", %c0%9c = "\\", %c0%ae =
+  // ".") and IIS %uXXXX forms also evaluated allow; downstream
+  // decoders that accept them see the separator, so judging does.
+  let out = skeleton(v).replace(/\u0000/g, "")
+    .replace(/%c0%af/gi, "/").replace(/%c0%9c/gi, "\\").replace(/%c0%ae/gi, ".")
+    .replace(/%u([0-9a-f]{4})/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/[\u2044\u2215\u2216\u2571\u29f5\u29f6\u29f7\u29f8\uff0f\uff3c]/g, "/");
   for (let i = 0; i < 6; i++) {
     try { const d = decodeURIComponent(out); if (d === out) break; out = d; } catch { break; }
   }
@@ -8357,7 +8418,7 @@ function collectNested(action, opts = {}) {
         // URL (metadata/SSRF bait).
         const t = v.trim();
         const wholeUrl = /^[a-z][a-z0-9+.-]{0,31}:\/{0,2}\S+$/i.test(t) && /^[a-z][a-z0-9+.-]{0,31}:(?:\/\/|\/|\\)/.test(t);
-        const wholePath = !/\s/.test(t) && (t.includes("/") || t.includes("\\") || /[\u2044\u2215\u2216\u2571\u29f5\u29f6\u29f7\u29f8]/.test(t) || t.startsWith("~") || t.startsWith(".")); // round-63 unicode slash lookalikes
+        const wholePath = !/\s/.test(t) && (t.includes("/") || t.includes("\\") || /[\u2044\u2215\u2216\u2571\u29f5\u29f6\u29f7\u29f8\uff0f\uff3c]/.test(t) || t.startsWith("~") || t.startsWith(".")); // round-63 unicode slash lookalikes
         if (!wholeUrl && !wholePath) {
           for (const m of v.matchAll(URL_RE)) { const h = hostFromUrl(m[0].replace(/\\/g, "/"));
             if (h === "invalid-url" || (isPrivateHost(h) && h !== "localhost" && !String(h).endsWith(".localhost"))) hosts.push(h); }
@@ -8445,7 +8506,7 @@ function collectNested(action, opts = {}) {
       // like a path/filename (separator, dotfile, extension, or a known
       // bare credential filename like id_rsa).
       const pathShaped = KEYSET_PATH.has(nk)
-        || /[/\\~\u2044\u2215\u2216\u2571\u29f5\u29f6\u29f7\u29f8]/.test(v) || v.trim().startsWith(".")
+        || /[/\\~\u2044\u2215\u2216\u2571\u29f5\u29f6\u29f7\u29f8\uff0f\uff3c]/.test(v) || v.trim().startsWith(".")
         || /\.[a-z0-9]{1,12}$/i.test(v.trim())
         || /^(id_(rsa|ed25519|ecdsa|dsa)|authorized_keys|known_hosts|kubeconfig|\.env.*|[a-z0-9]+[-_]key|keys?\.(json|ya?ml|toml)|utc--\d{4}-\d{2}-\d{2}t[\d.-]+z--.*)$/i.test(v.trim()); // geth keystore filename has no extension (round37)
       const docSeg = /^https?:\/\//i.test(v.trim()) && /(^|\/)(docs|blog|help|support|faq|guides|articles|wiki|guide|documentation|manual)\//i.test(dp) && !/\.env|id_(rsa|ed25519)/i.test(dp);
