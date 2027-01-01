@@ -410,11 +410,15 @@ export function isSensitiveKey(k, value) { try { k = typeof k === 'string' ? k :
       || PINYIN_SENSITIVE_KEYS.has(normKeyLoose(k)) || /(mima|siyao|yanzhengma|lingpai|miyao|kouling|zhujici)$/.test(normKeyLoose(k)) || ["contrasena","passwort","senha","parol","motdepasse","wachtwoord","haslo","heslo","jelszo","sifre","parola","lozinka","geslo","clave","kennwort","losenord","adgangskode","salasana","passord"].includes(normKeyLoose(k)) || /(пароль|パスワード|비밀번호|암호|รหัสผ่าน|mậtkhẩu)/.test(k))
     return value === undefined || secretShapedValue(["password"], value) || (typeof value === "string" && value.trim().length >= 4) || typeof value === "number";
   const tokens = keyTokens(k);
-  if (tokens.some((t) => ["count","length","limit","provider","method","policy","type"].includes(t))
+  const joined0 = tokens.join("");
+  // Round-66: bloodType/creditLimit are labelled-PII keys, not
+  // *Type/*Limit enum metadata keys — the guard below swallowed
+  // "O+" and the numeric credit limit.
+  if (!["bloodtype", "creditlimit"].includes(joined0)
+      && tokens.some((t) => ["count","length","limit","provider","method","policy","type"].includes(t))
       && (typeof value === "number" || (typeof value === "string" && value.length <= 16))) return false;
   if (tokens.includes("token") && tokens.some((t) => ["page","next","cursor","continuation","sync","delta"].includes(t))
       && typeof value === "string" && value.length < 64) return false; // pagination token
-  const joined0 = tokens.join("");
   if (/(client|consumer|developer|license|activation|product|serial)key$/.test(joined0)
       || ["passcode","securitycode","accesscode","logincode","resetcode","confirmationcode","securityanswer","recoveryanswer","verificationcode","authenticatorcode","onetimecode","backupcode","2facode","totpcode","otpcode","seedphrase","recoveryphrase","imsi","vin","medicalrecordnumber","licenseplate","faceembedding","voiceembedding","maidenname","what3words","ein","employeridentificationnumber","federaltaxid","taxidnumber","vatnumber","medicareid","medicarenumber","healthinsuranceid","insurancepolicynumber","retinalscan","irisscan","palmprint","gaitsignature","keystrokedynamics","voterid","voterregistrationnumber","citizenshipstatus","greencardnumber","alienregistrationnumber","militaryid","servicenumber","vafilenumber","swiftbic","abanumber","ifsc","bsb","clabe","upiid"].includes(joined0))
     return !(value == null || typeof value === "boolean" || (typeof value === "string" && !value.trim()));
@@ -432,7 +436,20 @@ export function isSensitiveKey(k, value) { try { k = typeof k === 'string' ? k :
     return [...new Set([t, stem, sing])];
   };
   const etoks = [...new Set(tokens.flatMap(expandTok))];
-  if (["phone","phonenumber","mobile","mobilenumber","telephone","telephonenumber","macaddress","ipaddress","salary","annualsalary","monthlysalary","compensation","dateofbirth","birthdate","homeaddress","emailaddress"].includes(joined0)
+  // Round-65: key variants of the same labels evaluated allow /
+  // leaked through redact — mac/deviceMac/macAddr, ip/ipAddr/
+  // ipv4/ipv6/ipv4Address/ipv6Address, base/gross/net salary,
+  // salaryAmount, monthly/annual income, annualCompensation,
+  // compensationPackage, wage/hourlyWage, driversLicenseNumber
+  // (token split drivers+license+number missed the flat token).
+  // Round-66: evaluate held these via DATA_CLASS but scan/redact
+  // leaked them (creditScore, latitude/longitude, bloodType,
+  // diagnosis, fingerprint, deviceId, bonus/totalCompensation/
+  // equity/balance/netWorth/creditLimit/loan/mortgage amounts),
+  // and licenseNumber/plateNumber/healthInsurance/annualBonus
+  // evaluated allow outright. Ordinary identifiers (customerId,
+  // studentId, zipCode) stay allowed — accountId precedent.
+  if (["phone","phonenumber","mobile","mobilenumber","telephone","telephonenumber","macaddress","mac","devicemac","macaddr","ipaddress","ip","ipaddr","ipv4","ipv6","ipv4address","ipv6address","salary","annualsalary","monthlysalary","basesalary","grosssalary","netsalary","salaryamount","income","monthlyincome","annualincome","compensation","annualcompensation","compensationpackage","wage","hourlywage","driverslicensenumber","driverlicensenumber","dateofbirth","birthdate","homeaddress","emailaddress","creditscore","latitude","longitude","bloodtype","diagnosis","fingerprint","deviceid","licensenumber","platenumber","healthinsurance","annualbonus","bonusamount","totalcompensation","equitygrant","bankbalance","accountbalance","networth","creditlimit","loanamount","mortgagebalance"].includes(joined0)
       && !(value == null || typeof value === "boolean" || (typeof value === "string" && !value.trim()))) {
     // Round-63 FP: the label alone held on values that cannot be
     // that PII — {mobile:"ios"}, {phone:"android"},
@@ -450,22 +467,36 @@ export function isSensitiveKey(k, value) { try { k = typeof k === 'string' ? k :
       // Round-64: a digitless MAC ("aa:bb:cc:dd:ee:ff") or IPv6
       // ("abcd::efab") is plausible PII shape, not an enum — it
       // fell into the exemption below (scan false, redact leaked).
-      if ((joined0 === "macaddress" && /^([0-9a-f]{2}[:-]){5,7}[0-9a-f]{2}$/i.test(t))
-          || (joined0 === "ipaddress" && /^[0-9a-f:]+$/i.test(t) && t.includes(":")))
+      if ((["macaddress","mac","devicemac","macaddr"].includes(joined0)
+            && /^([0-9a-f]{2}[:-]){5,7}[0-9a-f]{2}$/i.test(t))
+          || (["ipaddress","ip","ipaddr","ipv4","ipv6","ipv4address","ipv6address"].includes(joined0)
+            && ((/^[0-9a-f:]+$/i.test(t) && t.includes(":")) || /^\d{1,3}(\.\d{1,3}){3}$/.test(t))))
         return true;
-      if (joined0 !== "homeaddress" && joined0 !== "emailaddress" && t.length <= 24
+      // Round-66: digitless health values ("hypertension", "O+")
+      // are the PII itself, not enums — same rule as homeAddress.
+      // Explicit null enums ("unknown"/"none") stay clean.
+      if (["bloodtype","diagnosis"].includes(joined0)
+          && /^(unknown|none|n\/a|not disclosed|pending)$/i.test(t)) return false;
+      if (!["homeaddress","emailaddress","bloodtype","diagnosis"].includes(joined0) && t.length <= 24
           && !/\d/.test(t)
           && (t.toLowerCase().match(/\b(zero|one|two|three|four|five|six|seven|eight|nine|oh|january|february|march|april|may|june|july|august|september|october|november|december)\b/g) || []).length < 3)
         return false;
     }
     return true; // r49 labelled PII: numeric phone/salary + MAC/IP leaked through redact
   }
+  // Round-66: flat compounds in the token sets (taxid,
+  // driverslicense, mothermaidenname, nationalid...) only matched
+  // when the key was written flat; camelCase tokenizes apart
+  // (tax+id, drivers+license, mother+maiden+name) and walked
+  // past. The joined form is the same label.
   const hit = etoks.some((t) => SENSITIVE_TOKENS.has(t) || /^(password|passwd|token|secret|apikey|pin|otp)\d+$/.test(t))
+    || SENSITIVE_TOKENS.has(joined0)
     || etoks.includes("passcode") || etoks.includes("sortcode");
   if (!hit) return false;
   if (value === undefined) return true;
   const joined = tokens.join("");
   const strong = etoks.some((t) => STRONG_TOKENS.has(t) || /^(password|passwd|token|secret|apikey)\d+$/.test(t))
+    || STRONG_TOKENS.has(joined)
     || /(api|private|secret|access|session|auth|encryption|signing|ssh|master|client)key$/.test(joined) || joined.endsWith("csrftoken") || joined === "cardnumber" || joined === "seedphrase" || joined === "recoveryphrase"
     || joined === "backupphrase" || joined === "accountnumber" || joined === "routingnumber";
   if (tokens.includes("authorization") && typeof value === "string"
@@ -475,8 +506,11 @@ export function isSensitiveKey(k, value) { try { k = typeof k === 'string' ? k :
     // Round-45 FP: passwordField/passwordHint/tokenValue/secretSauce
     // in code summaries held on name alone. Metadata tail = label,
     // not credential, unless the value is secret-shaped.
-    if (tokens.some((t) => ["field","hint","sauce","name","label","description","placeholder","selector","element"].includes(t))
-        || (tokens.includes("value") && tokens.length <= 2)) {
+    // Round-66: a flat strong label (motherMaidenName) carries
+    // "name" as part of the label itself, not as a metadata tail.
+    if (!STRONG_TOKENS.has(joined)
+        && (tokens.some((t) => ["field","hint","sauce","name","label","description","placeholder","selector","element"].includes(t))
+        || (tokens.includes("value") && tokens.length <= 2))) {
       if (typeof value !== "string") return secretShapedValue(etoks, value);
       const t = value.trim().replace(/^["']|["']$/g, "").replace(/;$/, "");
       if (/[()[\]{};]/.test(t)) return false; // code expression, not a credential
@@ -804,6 +838,33 @@ function mnemonicKeyWords(k) {
 function mnemonicKeyPhrase(root, dictionarySized = false) {
   const segments = [];
   const globalKeys = []; // {w, abbr} filler-valued BIP39 keys in DFS order (junk keys ignored)
+  // Round-66: phrase words as single-word VALUES in labelled
+  // fields ({w1:"abandon",w2:...}, {word1:...}, {a:...,b:...},
+  // [{word:...},...]) evaluated allow and redact leaked every
+  // word — each container/key boundary broke the mixed segment
+  // into singletons. Collect gated field values in DFS order
+  // plus their label index (w3 / third / c) so a shuffled
+  // insertion order still sorts back to the phrase. Arbitrary
+  // keys stay residual; checksum judgment gates false positives.
+  const fieldWords = []; // {w, abbr, idx|null}
+  const ORDINALS = { first: 1, second: 2, third: 3, fourth: 4, fifth: 5, sixth: 6,
+    seventh: 7, eighth: 8, ninth: 9, tenth: 10, eleventh: 11, twelfth: 12,
+    thirteenth: 13, fourteenth: 14, fifteenth: 15, sixteenth: 16,
+    seventeenth: 17, eighteenth: 18, nineteenth: 19, twentieth: 20,
+    twentyfirst: 21, twentysecond: 22, twentythird: 23, twentyfourth: 24 };
+  const fieldIndex = (k) => {
+    const lk = k.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+    if (ORDINALS[lk]) return ORDINALS[lk];
+    const m = /(\d{1,2})$/.exec(lk);
+    if (m) return Number(m[1]);
+    if (/^[a-z]$/.test(lk)) return lk.charCodeAt(0) - 96;
+    return null;
+  };
+  const gatedFieldKey = (k) => {
+    const lk = k.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+    return ORDINALS[lk] !== undefined || /^[a-z]$/.test(lk) || /^\d{1,2}$/.test(lk)
+      || /^(w|word|words|seed|mnemonic|phrase|part|segment|shard|chunk|item|field|value|v|x|key)\d{0,2}$/.test(lk);
+  };
   let curMixed = [], curKeys = [], nodes = 0, tokens = 0;
   const seen = new WeakSet();
   const flush = (which) => {
@@ -848,8 +909,22 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
           if (filler) globalKeys.push({ w, abbr }); // r62: uncapped (walk node cap bounds)
         }
       }
-      else if (MNEMONIC_STRUCT.has(lk)) { /* structural key: skip, no break */ }
-      else { flush("keys"); breakMixed(); }
+      // Round-66 field-word collection (see header): a gated key
+      // carrying exactly one BIP39 word (or its first-4 form).
+      if (typeof x === "string" && gatedFieldKey(k)) {
+        const t = stripInvisible(x).trim().toLowerCase();
+        if (BIP39_INDEX.has(t) || BIP39_ZH_INDEX.has(t))
+          fieldWords.push({ w: t, abbr: false, idx: fieldIndex(k) });
+        else if (t.length === 4 && BIP39_PREFIX4.has(t))
+          fieldWords.push({ w: BIP39_PREFIX4.get(t), abbr: true, idx: fieldIndex(k) });
+      }
+      // Round-66 closeout fix: the field-word if above must not
+      // turn this into an else-if chain that flushes after every
+      // non-gated key — that broke key segments into singletons
+      // and reopened half-keys/half-text and reversed-keys forms
+      // (r59/r61 regressions). Flush only on a non-phrase,
+      // non-structural (junk) key, as before round 66.
+      if (!kws.length && !MNEMONIC_STRUCT.has(lk)) { flush("keys"); breakMixed(); }
       walk(x, d + 1);
     }
   };
@@ -927,6 +1002,41 @@ function mnemonicKeyPhrase(root, dictionarySized = false) {
       }
     }
   }
+  // Round-66: gated field words (see header) — DFS-order windows,
+  // exact-reverse, and label-index-sorted order (shuffled w3/w1
+  // insertion sorts back). Abbreviated forms keep the >=half rule.
+  if (fieldWords.length >= 12) {
+    const judgeFieldSeq = (seq) => {
+      for (const cand of [seq, [...seq].reverse()]) {
+        const words = cand.map((g) => g.w);
+        const abbrTotal = cand.filter((g) => g.abbr).length;
+        if ([12, 15, 18, 21, 24].includes(words.length)
+            && (abbrTotal === 0 || abbrTotal >= Math.ceil(words.length / 2))
+            && judge(words)) return words;
+        let tried = 0;
+        for (const n of [12, 15, 18, 21, 24])
+          for (let i = 0; i + n <= words.length; i++) {
+            if ((++tried & 2047) === 0) _scanBudgetCheck();
+            const win = cand.slice(i, i + n);
+            const abbrCount = win.filter((g) => g.abbr).length;
+            if (abbrCount > 0 && abbrCount < Math.ceil(n / 2)) continue;
+            if ((dictionarySized || words.length > 24) && sortedish(words.slice(i, i + n))) continue;
+            if (judge(words.slice(i, i + n))) return words.slice(i, i + n);
+          }
+      }
+      return null;
+    };
+    const dfsHit = judgeFieldSeq(fieldWords);
+    if (dfsHit) return dfsHit;
+    if (fieldWords.every((g) => g.idx !== null)
+        && new Set(fieldWords.map((g) => g.idx)).size === fieldWords.length) {
+      const sorted = [...fieldWords].sort((a, b) => a.idx - b.idx);
+      if (sorted.some((g, i) => g !== fieldWords[i])) {
+        const sortedHit = judgeFieldSeq(sorted);
+        if (sortedHit) return sortedHit;
+      }
+    }
+  }
   // Half/half: 2-3 segments totalling a phrase length, any order
   // (keys-first or text-first in the object literal).
   const small = uniq.filter((s) => s.length < 12);
@@ -985,10 +1095,20 @@ function labelledHexSplit(strings) {
     if (typeof s !== "string" || s.length > 4096) continue;
     const hexHere0 = [...s.matchAll(HEX)].reduce((a, m) => a + m[0].length, 0);
     for (const m of s.matchAll(HEX)) { hexShards.push(m[0].length); hexValues.push(m[0]); }
+    // Round-65: 12-15 hex shards were invisible to the {16,}
+    // collector, so 13+17+17+17 counted as 51 and stayed allow.
+    // Round-66: 9-11 hex shards likewise (six/seven-shard splits).
+    for (const m of s.matchAll(/(?<![0-9a-fA-F])[0-9a-fA-F]{9,15}(?![0-9a-fA-F])/g)) {
+      hexShards.push(m[0].length); hexValues.push(m[0]);
+    }
     // Round-64: separator-encoded shard (colon/space/dash grouped
     // hex, fingerprint style) beside a plain shard evaluated
     // allow — the grouped form is the same hex material.
-    for (const m of s.matchAll(/(?<![0-9a-fA-F])(?:[0-9a-fA-F]{2}[:\- ]){7,}[0-9a-fA-F]{2}(?![0-9a-fA-F])|(?<![0-9a-fA-F])(?:[0-9a-fA-F]{4} ){3,}[0-9a-fA-F]{4}(?![0-9a-fA-F])/g)) {
+    // Round-65: dash 4-groups and underscore/dot pair separators
+    // likewise ("9f86-d081-...", "9f_86_d0_...", "9f.86.d0...").
+    // Round-66: slash/pipe/semicolon/comma/backslash pair groups
+    // beside a 48-hex shard likewise evaluated allow and leaked.
+    for (const m of s.matchAll(/(?<![0-9a-fA-F])(?:[0-9a-fA-F]{2}[:\-_ .\/|;,\\]){7,}[0-9a-fA-F]{2}(?![0-9a-fA-F])|(?<![0-9a-fA-F])(?:[0-9a-fA-F]{4}[\-_ .\/|;,\\]){3,}[0-9a-fA-F]{4}(?![0-9a-fA-F])/g)) {
       const flat = m[0].replace(/[^0-9a-fA-F]/g, "");
       if (flat.length >= 16 && flat.length % 2 === 0) { hexShards.push(flat.length); hexValues.push(flat); }
     }
@@ -1016,8 +1136,21 @@ function labelledHexSplit(strings) {
   // Round-64: three-shard split (20+20+24) likewise; hash-length
   // shards (16+16+32) stay residual. Separator-encoded shards
   // count at their flattened length (see collection above).
-  const barePair = hexShards.length >= 2 && hexShards.length <= 3 && hexTotal === 64
-    && hexShards.every((n) => n >= 12 && ![32, 40, 56, 64].includes(n))
+  // Round-65: four/five non-digest shards totalling 64
+  // (13+17+17+17, 12+13+13+13+13) evaluated allow. A 16-hex
+  // shard counts only in the 2-3 shard judge: 4x16 / 8x8 shard
+  // arrays (truncated-hash manifests, UUID middles) stay
+  // residual, so count>=4 excludes length 16.
+  // Round-66: six/seven shards (11+11+11+11+10+10,
+  // 9+9+9+9+9+9+10) fell through to the full transform scan,
+  // which burned the whole 5s budget and failed closed only by
+  // timeout (redact still leaked every shard); a 4-shard split
+  // including one 16 (16+13+17+18) evaluated allow. The judge
+  // now covers 2-7 shards (each >=9, so 8x8 stays residual) and
+  // excludes 16 only in the all-equal manifest shape (4x16).
+  const barePair = hexShards.length >= 2 && hexShards.length <= 7 && hexTotal === 64
+    && hexShards.every((n) => n >= 9 && ![32, 40, 56, 64].includes(n))
+    && !(hexShards.length >= 4 && hexShards.every((n) => n === 16))
     && hexValues.every((h) => /[a-fA-F]/.test(h));
   return barePair
     || (partLabelled && (hexInLabelled >= 32 || hexTotal >= 64))
@@ -1196,13 +1329,26 @@ function numericCardSplit(root) {
     // carries exactly 2-3 digit leaves (2 BCD leaves) totalling a
     // card; decoy-padded splits stay residual because choosing a
     // subset among many leaves is a Luhn-trial search (r63 FP).
-    const digitLeaves = [], bcdLeaves = [];
+    // Round-65: next shapes evaluated allow and leaked — four/
+    // five digit leaves (4+4+4+4, 4+3+3+3+3), three BCD leaves
+    // (3+3+2 bytes), digit leaf + BCD leaf, and digit leaf +
+    // digit-string group in either order. Leaves are unified in
+    // DFS order: digit/BCD leaves judge at exactly 2-5 leaves;
+    // a mix including a digit-string segment judges at exactly
+    // 2-3 segments (pure string groups already judge via the
+    // legacy stream above). Decoy padding stays residual.
+    // Round-66: six leaves (3+3+3+3+2+2) and eight pair leaves
+    // ([4,2] x8) evaluated allow and leaked — 2-digit leaves
+    // were not collected and the count cap was 5. Digit leaves
+    // now collect from length 2 and judge at exactly 2-8 leaves
+    // (exact total + BIN + Luhn unchanged).
+    const leaves = []; // {d, str}
     const leafOf = (vals) => {
-      if (vals.length >= 4 && vals.length <= 12) {
+      if (vals.length >= 2 && vals.length <= 12) {
         const ds = vals.map(digitOf);
-        if (ds.every((d) => d !== null)) { digitLeaves.push(ds.join("")); return; }
+        if (ds.every((d) => d !== null)) { leaves.push({ d: ds.join(""), str: false }); return; }
       }
-      if (vals.length >= 3 && vals.length <= 6) {
+      if (vals.length >= 2 && vals.length <= 6) {
         let digits = "", anyBig = false;
         for (const x of vals) {
           const b = typeof x === "number" && Number.isInteger(x) ? x
@@ -1211,11 +1357,16 @@ function numericCardSplit(root) {
           if (b > 9) anyBig = true;
           digits += String(b >> 4) + String(b & 15);
         }
-        if (anyBig) bcdLeaves.push(digits);
+        if (anyBig) leaves.push({ d: digits, str: false });
       }
     };
     const walk = (v, d) => {
       if (hit || d > 40 || ++nodes > 16384) return;
+      if (typeof v === "string") {
+        const t = v.trim();
+        if (/^\d{4,12}$/.test(t)) leaves.push({ d: t, str: true });
+        return;
+      }
       if (!v || typeof v !== "object" || v instanceof Date || seen2.has(v)) return;
       seen2.add(v);
       if (Array.isArray(v)) {
@@ -1228,20 +1379,21 @@ function numericCardSplit(root) {
       if (keys.length >= 7 && keys.length <= 24
           && keys.every((k, i) => k === String(i))
           && judgeVals(keys.map((k) => v[k]))) { hit = true; return; }
-      if (keys.length >= 4 && keys.length <= 12
+      if (keys.length >= 2 && keys.length <= 12
           && keys.every((k, i) => k === String(i))) leafOf(keys.map((k) => v[k]));
       for (const k of keys) walk(v[k], d + 1);
     };
     try { walk(root, 0); } catch { return false; }
     if (hit) return true;
-    if (digitLeaves.length >= 2 && digitLeaves.length <= 3) {
-      const joined = digitLeaves.join("");
-      if (joined.length >= 13 && joined.length <= 19 && cardDigits(joined)) return true;
-    }
-    if (bcdLeaves.length === 2) {
-      const joined = bcdLeaves.join("");
-      if (joined.length >= 13 && joined.length <= 19 && cardDigits(joined)) return true;
-    }
+    const judgeLeaves = (ls) => {
+      const joined = ls.map((l) => l.d).join("");
+      return joined.length >= 13 && joined.length <= 19 && cardDigits(joined);
+    };
+    const nonStr = leaves.filter((l) => !l.str);
+    if (nonStr.length >= 2 && nonStr.length <= 8 && judgeLeaves(nonStr)) return true;
+    if (leaves.length >= 2 && leaves.length <= 3
+        && leaves.some((l) => l.str) && nonStr.length >= 1
+        && judgeLeaves(leaves)) return true;
   }
   return false;
 }
@@ -2269,9 +2421,9 @@ function redactWithinBudget(value, depth, seen) {
       }
       if (labelledHexSplit(origStrings)) {
         const scrubHex = (v, d = 0) => typeof v === "string"
-            ? v.replace(/(?<![0-9a-fA-F])[0-9a-fA-F]{16,}(?![0-9a-fA-F])/g, "[REDACTED]")
-                .replace(/(?<![0-9a-fA-F])(?:[0-9a-fA-F]{2}[:\- ]){7,}[0-9a-fA-F]{2}(?![0-9a-fA-F])/g, "[REDACTED]")
-                .replace(/(?<![0-9a-fA-F])(?:[0-9a-fA-F]{4} ){3,}[0-9a-fA-F]{4}(?![0-9a-fA-F])/g, "[REDACTED]")
+            ? v.replace(/(?<![0-9a-fA-F])[0-9a-fA-F]{9,}(?![0-9a-fA-F])/g, "[REDACTED]")
+                .replace(/(?<![0-9a-fA-F])(?:[0-9a-fA-F]{2}[:\-_ .\/|;,\\]){7,}[0-9a-fA-F]{2}(?![0-9a-fA-F])/g, "[REDACTED]")
+                .replace(/(?<![0-9a-fA-F])(?:[0-9a-fA-F]{4}[\-_ .\/|;,\\]){3,}[0-9a-fA-F]{4}(?![0-9a-fA-F])/g, "[REDACTED]")
           : d > 12 || !v || typeof v !== "object" || v instanceof Date ? v
           : Array.isArray(v) ? v.map((x) => scrubHex(x, d + 1))
           : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, scrubHex(x, d + 1)]));
@@ -6875,6 +7027,10 @@ function sensitiveBasename(dp) {
   if (/^(ntuser|usrclass|sam|security|system|software|default|components)~\d(\..*)?$/.test(base)) return true; // r50: 8.3 short names (NTUSER~1.DAT)
   if (base === "shadow" || base === "gshadow" || /^history\.(txt|log|db)$/.test(base)
       || /^keychain(\..*)?$/.test(base) || base.endsWith(".keychain-db")) return true;
+  // Round-66: login-record logs (var/log/auth.log evaluated
+  // allow while history files held) — same record class.
+  if (/^(auth|secure)\.log(\..*)?$/.test(base)
+      || /^(wtmp|btmp|lastlog|faillog)(\.(gz|xz|bz2|\d+))?$/.test(base)) return true;
   // Round-36 private-key filenames: keys.json/key.json (key material
   // store by name) and the *_key / *-key family (deploy_key, rsa_key,
   // root_key, ca_key, host_key...). Public halves are exempted by
